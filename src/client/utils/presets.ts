@@ -8,6 +8,9 @@ import type { PartStrokes, ProfileAppearance, StrokeConfig } from '../types'
  */
 export interface BuiltinPreset {
   key: string
+  /** Swatch-dot presentation. 'clear' draws a transparent checker sample; the
+   *  default (absent) derives the dot from `appearance.color`. */
+  dot?: 'clear'
   appearance: ProfileAppearance
 }
 
@@ -28,6 +31,10 @@ const zeroStrokes = (): PartStrokes => {
 export const BUILTIN_PRESETS: BuiltinPreset[] = [
   {
     key: 'default',
+    // dot: 'clear' marks the swatch dot as a transparent checker sample. It is
+    // presentation only — `color: null` still means "no theme color", so the
+    // applied appearance is unchanged.
+    dot: 'clear',
     appearance: {
       color: null,
       opacities: { bg: 0.85, sidebar: 0.93, card: 1, input: 1 },
@@ -64,10 +71,12 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     },
   },
   {
-    // Minimal: near-solid surfaces, no frost, system theme color.
+    // Minimal: near-solid surfaces, no frost. The swatch dot carries a faint
+    // light white so the card reads as "white" at a glance instead of falling
+    // into the no-color state, which used to draw a check mark here.
     key: 'minimal',
     appearance: {
-      color: null,
+      color: [0, 0, 0.96],
       opacities: { bg: 0.97, sidebar: 0.97, card: 1, input: 1 },
       blurs: { ...zeroBlurs },
       strokes: zeroStrokes(),

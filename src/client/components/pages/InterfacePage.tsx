@@ -30,18 +30,24 @@ interface PartDef {
   isHeaderBar?: boolean
 }
 
+// Card order is the order they appear in the grid, and it is deliberately NOT
+// the historical one: the eight surfaces the user actually tunes day to day
+// come first, in the order they reach for them, and the rest follow. Adding a
+// row here also shifts every `--d` stagger below it, which is fine -- the
+// stagger is derived from the index, not hard-coded.
 const PARTS: PartDef[] = [
-  { opKey: 'bg', labelKey: 'uiOpacityBg', Icon: CanvasIcon },
-  { opKey: 'sidebar', labelKey: 'uiOpacitySide', Icon: SidebarIcon },
-  { opKey: 'card', labelKey: 'uiOpacityCard', Icon: ChatIcon },
-  { opKey: 'input', labelKey: 'uiOpacityInput', Icon: InputIcon },
   { isSettings: true, labelKey: 'uiSop', Icon: GearIcon },
+  { opKey: 'bg', labelKey: 'uiOpacityBg', Icon: CanvasIcon },
   { isChat: true, labelKey: 'uiChatRegion', Icon: TextIcon },
-  { isTrajectory: true, labelKey: 'uiTrajectory', Icon: TrajectoryIcon },
-  { isProduced: true, labelKey: 'uiProduced', Icon: TextIcon },
-  { isHeader: true, labelKey: 'uiHeader', Icon: PanelIcon },
+  { opKey: 'input', labelKey: 'uiOpacityInput', Icon: InputIcon },
   { isHeaderBar: true, labelKey: 'uiHeaderBar', Icon: HeaderBarIcon },
+  { opKey: 'sidebar', labelKey: 'uiOpacitySide', Icon: SidebarIcon },
   { isPanel: true, labelKey: 'uiPanelNative', Icon: PanelIcon },
+  { isProduced: true, labelKey: 'uiProduced', Icon: TextIcon },
+  { opKey: 'card', labelKey: 'uiOpacityCard', Icon: ChatIcon },
+  // Not named in the requested order: keep these after the eight above.
+  { isTrajectory: true, labelKey: 'uiTrajectory', Icon: TrajectoryIcon },
+  { isHeader: true, labelKey: 'uiHeader', Icon: PanelIcon },
 ]
 
 export function InterfacePage({ p }: { p: ThemeSectionProps }) {
@@ -58,17 +64,33 @@ export function InterfacePage({ p }: { p: ThemeSectionProps }) {
   const [tpRev, setTpRev] = useState(0)
   useEffect(() => subscribeThirdParty(() => setTpRev(v => v + 1)), [])
   void tpRev
+  // Same v0.2.10 class, one control further down: 「标题条带文字」 is a CONTROLLED
+  // <select> whose `value` is read straight off `cfg`, and its onChange only
+  // mutates `cfg` + debounces the write -- neither bumps `metaRev`. React
+  // therefore never re-rendered, the select kept rendering the OLD value, and
+  // the choice only showed up after a restart re-read the config. Bumping this
+  // counter forces that render; the read itself is unchanged, which is why the
+  // dependency is recorded with `void` rather than inside the JSX.
+  const [inkRev, setInkRev] = useState(0)
+  void inkRev
+  // 「标题条带文字」 only has anything to act on in the Windows desktop shell:
+  // its whole implementation is gated on `data-windows-titlebar`, an attribute
+  // the Windows preload stamps on <html>. On macOS the host writes
+  // `data-platform='darwin'` and draws the top of the window with the system's
+  // own traffic-light controls -- there is no strip, so the select would render,
+  // save, and do nothing at all. Hidden rather than disabled: a control that can
+  // never act is worse than no control.
+  // Read per render, not memoised: if the host stamps the attribute after this
+  // page first mounts, any later re-render (the page already subscribes to
+  // metaRev) picks it up instead of freezing the wrong verdict.
+  const hasCaptionStrip = typeof document !== 'undefined'
+    && document.documentElement.getAttribute('data-platform') !== 'darwin'
   // The panel row owns the host's own right Sidebar only. The dsh-better-sidebar
   // workbench used to ride this row too, but it is an artifact viewer, not a page
   // column, so since 0.3.2 it belongs to the produced row below (PRODUCED_RULE).
 
   return (
     <>
-      <header className="dab-head dab-rise" style={{ '--d': 0 } as CSSProperties}>
-        <div className="dab-overline">Surfaces</div>
-        <h2 className="dab-h1">{t('uiTitle')}</h2>
-        <p className="dab-desc">{t('descInterface')}</p>
-      </header>
 
       <div className="dab-grid-parts">
         {PARTS.map((part, i) => {
@@ -91,7 +113,7 @@ export function InterfacePage({ p }: { p: ThemeSectionProps }) {
           const blurKey: keyof PartBlurs = isChat ? 'chat' : isTrajectory ? 'trajectory' : isSettings ? 'settings' : isPanel ? 'panel' : isProduced ? 'produced' : isHeader ? 'header' : isHeaderBar ? 'headerBar' : opKey!
           const opacity = isChat ? rChatTextOpacity() : isTrajectory ? rTrajectoryOpacity() : isSettings ? rSop() : isPanel ? rPanelOpacity() : isProduced ? rProducedOpacity() : isHeader ? rHeaderOpacity() : isHeaderBar ? rHeaderBarOpacity() : rOps()[opKey!]
           return (
-            <section key={blurKey} className="dab-card dab-card-hover dab-rise" style={{ '--d': i + 1 } as CSSProperties}>
+            <section key={blurKey} className="dab-card dab-card-hover dab-rise" style={{ '--d': i } as CSSProperties}>
               <div className="dab-part-head">
                 <div className="dab-part-ico"><Icon size={16} /></div>
                 <div className="dab-part-name">{label}</div>
@@ -185,10 +207,10 @@ export function InterfacePage({ p }: { p: ThemeSectionProps }) {
                   that sits on it. Issue #30: following the strip's own brightness fixes
                   an invisible white toggle but turns 「应用 / 编辑」 black under a dark
                   theme, and the two reports wanted opposite winners, so this picks. */}
-              {isHeaderBar && (
-                <div className="dab-slider-block" title={t('captionInkHint')}>
+              {isHeaderBar && hasCaptionStrip && (
+                <div className="dab-inline-block" title={t('captionInkHint')}>
                   <span className="dab-slider-label">{t('captionInkLabel')}</span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <div className="dab-inline-control">
                     <select
                       className="dab-select"
                       value={rCaptionInk()}
@@ -198,6 +220,9 @@ export function InterfacePage({ p }: { p: ThemeSectionProps }) {
                         // re-applies or releases the ink on the sidebar's fixed controls.
                         applyHeaderBar()
                         saveConfig()
+                        // Without this the controlled `value` below is re-read from the
+                        // same unchanged render and the box snaps back (v0.2.10 class).
+                        setInkRev(v => v + 1)
                       }}>
                       <option value="auto">{t('captionInkAuto')}</option>
                       <option value="theme">{t('captionInkTheme')}</option>
@@ -216,7 +241,7 @@ export function InterfacePage({ p }: { p: ThemeSectionProps }) {
           plugin that fills from them fades too — and its author had no way to know.
           The scan names who is installed and what of ours they read; this card is where
           that shows up, and where the whole class can be switched off. */}
-      <section className="dab-card dab-rise" style={{ '--d': PARTS.length + 1 } as CSSProperties}>
+      <section className="dab-card dab-rise" style={{ '--d': PARTS.length } as CSSProperties}>
         <div className="dab-row-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <div className="dab-part-ico"><PanelIcon size={16} /></div>

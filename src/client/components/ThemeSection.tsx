@@ -49,11 +49,20 @@ export function ThemeSection(props: ThemeSectionProps & { surface?: ThemeSurface
   // re-renders all five pages at once. That churn is what makes LiveSlider's
   // sync effect fire mid-drag and yank the thumb back, so keep the elements
   // memoized on the few props that actually change them.
+  // Order is deliberate: 背景 → 界面 → 色彩 → 字体 → 配置.
+  //
+  // Background leads because it is what people open this panel to change, and
+  // the tab that is selected on open should be the one with the broadest
+  // everyday use. 配置 (whole-profile presets / import / export) is a bulk,
+  // occasional action — it belongs at the end, after the per-surface knobs,
+  // not in front of them.
+  //
+  // `page` defaults to 0, so the FIRST entry here is the one shown on open.
   const pages = useMemo(() => [
-    { label: t('pageColor'), Icon: DropletIcon, node: <ColorPage p={props} notify={notify} /> },
-    { label: t('pageInterface'), Icon: LayersIcon, node: <InterfacePage p={props} /> },
-    { label: t('pageFont'), Icon: FontIcon, node: <FontPage p={props} notify={notify} /> },
     { label: t('pageBackground'), Icon: PhotoIcon, node: <BackgroundPage p={props} notify={notify} /> },
+    { label: t('pageInterface'), Icon: LayersIcon, node: <InterfacePage p={props} /> },
+    { label: t('pageColor'), Icon: DropletIcon, node: <ColorPage p={props} notify={notify} /> },
+    { label: t('pageFont'), Icon: FontIcon, node: <FontPage p={props} notify={notify} /> },
     { label: t('pageProfile'), Icon: SlidersIcon, node: <ProfilePage p={props} notify={notify} /> },
   ], [t, props, notify])
 

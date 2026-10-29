@@ -1,4 +1,4 @@
-import type { RpcResultLike, UploadOutcome } from './types'
+import type { RpcResultLike, UploadOutcome, HistoryEntry, BgState } from './types'
 import { cfg, adoptConfig, setWpUrl, setWpImageUrl, setWpVideoUrl, rWpImage } from './state'
 import { adoptHostInfo } from './host-compat/release'
 
@@ -137,11 +137,11 @@ export async function persistVideo(dataUrl: string | null): Promise<boolean> {
 /** Download a wallpaper from a network URL and persist it into the local slot
  *  (the host replaces wallpaper.jpg). Returns the freshly stored serve URL on
  *  success, or the host's failure message. */
-export async function setWallpaperFromUrl(url: string): Promise<{ ok: boolean; wallpaperUrl?: string | null; error?: string }> {
+export async function setWallpaperFromUrl(url: string, thumb = ''): Promise<{ ok: boolean; wallpaperUrl?: string | null; history?: HistoryEntry[]; error?: string }> {
   if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
   let res: RpcResultLike | undefined
   try {
-    res = await rpcCallFn(rpcEndpoint('setWallpaperUrl'), { url })
+    res = await rpcCallFn(rpcEndpoint('setWallpaperUrl'), { url, thumb })
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) }
   }
@@ -150,9 +150,9 @@ export async function setWallpaperFromUrl(url: string): Promise<{ ok: boolean; w
     const err = (res as { error?: { message?: string } }).error
     return { ok: false, error: err?.message ?? 'request failed' }
   }
-  const v = res.value as { ok?: boolean; wallpaperUrl?: string | null; error?: string }
+  const v = res.value as { ok?: boolean; wallpaperUrl?: string | null; history?: HistoryEntry[]; error?: string }
   return v?.ok === true
-    ? { ok: true, wallpaperUrl: v.wallpaperUrl ?? null }
+    ? { ok: true, wallpaperUrl: v.wallpaperUrl ?? null, history: Array.isArray(v.history) ? v.history : undefined }
     : { ok: false, error: v?.error ?? 'failed' }
 }
 
@@ -209,16 +209,39 @@ export function uploadRefusalText(o: UploadOutcome, t: (key: string) => string, 
   return t(fallbackKey)
 }
 
-/** Upload a video's raw bytes over HTTP (MIME in Content-Type, body untouched
- *  — no base64 inflation that would blow the RPC body limit on large clips). */
-export async function uploadVideo(blob: Blob, mime: string): Promise<UploadOutcome> {
+/** The desktop shell's file-path bridge (Electron preload:
+ *  `contextBridge.exposeInMainWorld('__DSH_HOST_PATHS__', { pathFor })`).
+ *  Browsers never expose a File's real path, so this is `undefined` on the web
+ *  build — which is exactly why video history is desktop-only. */
+interface HostPathsBridge { pathFor?: (file: File) => string }
+
+/** Absolute path of a picked/dropped file, or null when the environment has no
+ *  bridge (web build) or the shell declines to answer. */
+export function filePathOf(file: File | null | undefined): string | null {
+  if (file === null || file === undefined) return null
   try {
-    const res = await fetch(VIDEO_UPLOAD_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': mime || 'application/octet-stream' },
-      body: blob,
-    })
-    return res.ok ? { ok: true } : await refusedUpload(res)
+    const bridge = (globalThis as { __DSH_HOST_PATHS__?: HostPathsBridge }).__DSH_HOST_PATHS__
+    const p = bridge?.pathFor?.(file)
+    return typeof p === 'string' && p.length > 0 ? p : null
+  } catch {
+    // A throwing bridge is the same as no bridge: the caller falls back.
+    return null
+  }
+}
+
+/** Upload a video's raw bytes over HTTP (MIME in Content-Type, body untouched
+ *  — no base64 inflation that would blow the RPC body limit on large clips).
+ *  `srcPath` / `thumb` ride along as headers so the host can record a
+ *  path-only history entry without ever seeing the bytes again. */
+export async function uploadVideo(blob: Blob, mime: string, srcPath: string | null = null, thumb = ''): Promise<UploadOutcome & { history?: HistoryEntry[] }> {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': mime || 'application/octet-stream' }
+    if (srcPath !== null) headers['x-dab-src-path'] = encodeURIComponent(srcPath)
+    if (thumb !== '') headers['x-dab-thumb'] = thumb
+    const res = await fetch(VIDEO_UPLOAD_URL, { method: 'POST', headers, body: blob })
+    if (!res.ok) return await refusedUpload(res)
+    const body = await res.json().catch(() => null) as { history?: unknown } | null
+    return { ok: true, history: Array.isArray(body?.history) ? body.history as HistoryEntry[] : undefined }
   } catch (e) {
     console.warn('dsh-any-background: video upload failed', e)
     return { ok: false }
@@ -227,19 +250,87 @@ export async function uploadVideo(blob: Blob, mime: string): Promise<UploadOutco
 
 /** Upload a wallpaper's raw bytes over HTTP — same streaming model as videos,
  *  original pixels preserved, zero base64 round-trips. */
-export async function uploadWallpaper(blob: Blob): Promise<UploadOutcome> {
+export async function uploadWallpaper(blob: Blob, thumb = '', origin: string | null = null): Promise<UploadOutcome & { history?: HistoryEntry[] }> {
   try {
-    const res = await fetch(WALLPAPER_UPLOAD_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': blob.type || 'image/jpeg' },
-      body: blob,
-    })
-    return res.ok ? { ok: true } : await refusedUpload(res)
+    const headers: Record<string, string> = { 'Content-Type': blob.type || 'image/jpeg' }
+    // The host archives one copy for the recent strip; the thumbnail has to
+    // come from here because the node half has no image decoder.
+    if (thumb !== '') headers['x-dab-thumb'] = thumb
+    // The path the file was picked from: the strip uses it to recognise a
+    // repeat pick and move the existing entry forward instead of adding a
+    // second tile. Absent on the web build, where the path is not exposed.
+    if (origin !== null) headers['x-dab-src-path'] = encodeURIComponent(origin)
+    const res = await fetch(WALLPAPER_UPLOAD_URL, { method: 'POST', headers, body: blob })
+    if (!res.ok) return await refusedUpload(res)
+    // The host records the entry before answering and returns the resulting
+    // list, so this response IS the strip's new state — no polling.
+    const body = await res.json().catch(() => null) as { history?: unknown } | null
+    return { ok: true, history: Array.isArray(body?.history) ? body.history as HistoryEntry[] : undefined }
   } catch (e) {
     console.warn('dsh-any-background: wallpaper upload failed', e)
     return { ok: false }
   }
 }
+
+/** Re-install a recent wallpaper by index. Images come from the archived copy;
+ *  videos are copied in from their original path at this moment (which is why
+ *  a missing original reports `source missing`). */
+export async function setFromHistory(index: number): Promise<{ ok: boolean; wallpaperUrl?: string | null; videoUrl?: string | null; history?: HistoryEntry[]; bgState?: BgState; error?: string }> {
+  if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
+  try {
+    const res = await rpcCallFn(rpcEndpoint('historySet'), { index })
+    if (!res || res.ok !== true) {
+      const err = (res as { error?: { message?: string } } | undefined)?.error
+      return { ok: false, error: err?.message ?? 'failed' }
+    }
+    return (res as { value?: { ok: boolean; wallpaperUrl?: string | null; videoUrl?: string | null; history?: HistoryEntry[]; bgState?: BgState; error?: string } }).value
+      ?? { ok: false, error: 'no response' }
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/** Which recent entries no longer resolve (deleted original, unmounted volume).
+ *  Empty on failure, so a broken probe never greys the whole strip. */
+export async function historyLiveness(): Promise<number[]> {
+  if (!rpcCallFn) return []
+  try {
+    const res = await rpcCallFn(rpcEndpoint('historyAlive'), {})
+    if (!res || res.ok !== true) return []
+    const v = (res as { value?: { missing?: unknown } }).value
+    return Array.isArray(v?.missing) ? v.missing.filter((n): n is number => typeof n === 'number') : []
+  } catch {
+    return []
+  }
+}
+
+/** Remove one entry from the recent strip (its archived copy goes with it). */
+/** Persist an editor-committed crop: the live slot plus the history entry that
+ *  owns the foreground. Returns the updated list so the strip stays in sync. */
+export async function setFraming(kind: 'image' | 'video', bgState: { zoom: number; x: number; y: number; iw: number; ih: number }): Promise<{ ok: boolean; history?: HistoryEntry[] }> {
+  if (!rpcCallFn) return { ok: false }
+  try {
+    const res = await rpcCallFn(rpcEndpoint('framingSet'), { kind, bgState })
+    if (res === null || res === undefined || res.ok !== true) return { ok: false }
+    const v = (res as { value?: { ok?: boolean; history?: HistoryEntry[] } }).value
+    return { ok: v?.ok === true, history: Array.isArray(v?.history) ? v.history : undefined }
+  } catch {
+    return { ok: false }
+  }
+}
+
+export async function removeWallpaperHistory(index: number): Promise<{ ok: boolean; history?: HistoryEntry[] }> {
+  if (!rpcCallFn) return { ok: false }
+  try {
+    const res = await rpcCallFn(rpcEndpoint('historyRemove'), { index })
+    if (res === null || res === undefined || res.ok !== true) return { ok: false }
+    const v = (res as { value?: { ok?: boolean; history?: HistoryEntry[] } }).value
+    return { ok: v?.ok === true, history: Array.isArray(v?.history) ? v.history : undefined }
+  } catch {
+    return { ok: false }
+  }
+}
+
 
 /** Upload a custom font's raw bytes over HTTP; resolves the sniffed MIME on
  *  success, or a refusal the caller can report (an oversized font used to be
@@ -274,13 +365,26 @@ export function rotationFileUrl(file: string): string {
   return `/dsh-any-background/rotation/file?f=${encodeURIComponent(file)}`
 }
 
-export interface RotationAddResult { ok: boolean; index?: number; items?: Array<{ file: string; thumb: string }>; error?: string }
+export interface RotationAddResult { ok: boolean; index?: number; items?: Array<{ file?: string; srcPath?: string; mime?: string; thumb: string }>; error?: string }
 
 /** Add an image (data URL + small thumbnail) to the server-side rotation pool. */
 export async function rotationAdd(dataUrl: string, thumb: string): Promise<RotationAddResult> {
   if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
   try {
     const res = await rpcCallFn(rpcEndpoint('rotationAdd'), { dataUrl, thumb })
+    if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as RotationAddResult
+    return { ok: false, error: (res as { error?: { message?: string } })?.error?.message ?? 'request failed' }
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/** Add a VIDEO to the rotation pool. Pointer only -- the original file is never
+ *  copied, so this needs the desktop shell's real path (see `filePathOf`). */
+export async function rotationAddVideo(srcPath: string, thumb: string, mime: string | null): Promise<RotationAddResult> {
+  if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
+  try {
+    const res = await rpcCallFn(rpcEndpoint('rotationAddVideo'), { srcPath, thumb, mime })
     if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as RotationAddResult
     return { ok: false, error: (res as { error?: { message?: string } })?.error?.message ?? 'request failed' }
   } catch (e) {
@@ -302,11 +406,14 @@ export async function rotationRemove(index: number): Promise<{ ok: boolean; item
 
 /** Activate a rotation item: the server copies its bytes into the wallpaper
  *  slot and returns the serve URL for immediate display. */
-export async function rotationActivate(index: number): Promise<{ ok: boolean; wallpaperUrl?: string; error?: string }> {
+export async function rotationActivate(index: number): Promise<{ ok: boolean; wallpaperUrl?: string; videoUrl?: string; history?: HistoryEntry[]; error?: string }> {
   if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
   try {
     const res = await rpcCallFn(rpcEndpoint('rotationSet'), { index })
-    if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as { ok: boolean; wallpaperUrl?: string; error?: string }
+    // A pool item may be a VIDEO, in which case the server answers with
+    // `videoUrl` and no `wallpaperUrl` at all -- callers must branch on the
+    // key present, not on `wallpaperUrl` alone.
+    if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as { ok: boolean; wallpaperUrl?: string; videoUrl?: string; history?: HistoryEntry[]; error?: string }
     return { ok: false, error: (res as { error?: { message?: string } })?.error?.message ?? 'request failed' }
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) }

@@ -117,13 +117,8 @@ export function FontPage({ p, notify }: { p: ThemeSectionProps; notify: (msg: st
 
   return (
     <>
-      <header className="dab-head dab-rise" style={{ '--d': 0 } as CSSProperties}>
-        <div className="dab-overline">Typography</div>
-        <h2 className="dab-h1">{t('fontPageTitle')}</h2>
-        <p className="dab-desc">{t('descFont')}</p>
-      </header>
 
-      <section className="dab-card dab-rise dab-font-card" style={{ '--d': 1 } as CSSProperties}>
+      <section className="dab-card dab-rise dab-font-card" style={{ '--d': 0 } as CSSProperties}>
         <div className="dab-row-head">
           <div className="dab-font-title">
             <div className="dab-part-ico"><TextIcon size={16} /></div>

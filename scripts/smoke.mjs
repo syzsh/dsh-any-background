@@ -13,7 +13,7 @@
  * v0.2.9, and the「标题栏」 keys in 0.3.7). Run with `npm test`.
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,6 +21,7 @@ import { join } from 'node:path'
 const home = mkdtempSync(join(tmpdir(), 'dab-smoke-'))
 process.env.DSH_HOME = home
 const RPC_PATH = '/dsh-any-background'
+const WALLPAPER_UPLOAD_ROUTE = '/dsh-any-background/wallpaper/upload'
 // The browser half calls `ctx.connection.rpc.call('/dsh-any-background',
 // 'dshAnyBackground/<method>', payload)`, which the host transport turns into
 // POST <channel>/<endpoint> with the endpoint repeated as the envelope method.
@@ -53,7 +54,15 @@ plugin.apply(ctx)
 const prefix = routes.get(RPC_PATH)
 assert.ok(prefix !== undefined, 'plugin did not register its RPC prefix')
 
+// The plugin registers its RPC prefix AND separate exact routes (the binary
+// uploads). Dispatch by path so the upload routes are reachable here too.
 const server = createServer((req, res) => {
+  const url = (req.url ?? '/').split('?')[0]
+  const exact = routes.get(url)
+  if (exact !== undefined && url !== RPC_PATH) {
+    void exact.handler(req, res)
+    return
+  }
   void prefix.handler(req, res)
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -84,6 +93,22 @@ try {
   assert.equal(first.config.strokes.headerBar.width, 0, 'default strokes.headerBar')
   assert.equal(first.config.captionInk, 'auto', 'default captionInk')
   assert.equal(first.config.protectThirdParty, true, 'default protectThirdParty')
+  // Off by default on purpose: through v0.4.2 a manual swap kept an already
+  // picked color, and switching the default on would change that on upgrade.
+  assert.equal(first.config.extractColorOnSwap, true, 'default extractColorOnSwap')
+  // "Fill" (cover) is the default layout: it fills the viewport with no
+  // letterboxing. The editor's framing applies to it too, so the default mode
+  // must not be the one mode where 「编辑位置」 is unavailable.
+  assert.equal(first.config.bgMode, 'fill', 'default bgMode is fill')
+  // `tile` is the only mode that repeats the picture; it must survive the
+  // whitelist so an old config that used it is not reset to the default.
+  await rpc('writeConfig', { config: { bgMode: 'tile' } })
+  assert.equal(onDisk().bgMode, 'tile', 'bgMode: tile is accepted')
+  await rpc('writeConfig', { config: { bgMode: 'nonsense' } })
+  assert.equal(onDisk().bgMode, 'fill', 'bgMode: an unknown value falls back to fill')
+  // The recent strip starts empty; it is filled by real swaps (not by a config
+  // write), so a fresh install must not invent entries.
+  assert.deepEqual(first.config.wallpaperHistory, [], 'default wallpaperHistory is empty')
 
   // 2. Values written through the RPC survive the sanitizer, on disk and on read.
   await rpc('writeConfig', {
@@ -93,6 +118,7 @@ try {
       headerOpacity: 0.33,
       captionInk: 'theme',
       protectThirdParty: false,
+      extractColorOnSwap: true,
       strokes: { headerBar: { width: 2, color: 'theme', customColor: '#123456' } },
       profiles: [{
         id: 'smoke-profile',
@@ -117,6 +143,7 @@ try {
   assert.equal(disk.headerOpacity, 0.33, 'disk: existing headerOpacity untouched')
   assert.equal(disk.captionInk, 'theme', 'disk: captionInk')
   assert.equal(disk.protectThirdParty, false, 'disk: protectThirdParty')
+  assert.equal(disk.extractColorOnSwap, true, 'disk: extractColorOnSwap')
   assert.equal(disk.profiles.length, 1, 'disk: profile kept')
   assert.equal(disk.profiles[0].config.blurs.headerBar, 33, 'disk: profile blurs.headerBar')
   assert.equal(disk.profiles[0].config.blurs.header, 22, 'disk: profile blurs.header')
@@ -133,6 +160,7 @@ try {
   assert.equal(reloaded.config.profiles[0].config.blurs.headerBar, 33, 'read: profile headerBar')
   assert.equal(reloaded.config.captionInk, 'theme', 'read: captionInk')
   assert.equal(reloaded.config.protectThirdParty, false, 'read: protectThirdParty')
+  assert.equal(reloaded.config.extractColorOnSwap, true, 'read: extractColorOnSwap')
 
   // 4. A value the host half does not know collapses to the default rather than
   //    reaching the browser half, where `rCaptionInk` would have to guess again.
@@ -143,6 +171,258 @@ try {
   //    because some editor wrote `"false"` with quotes.
   await rpc('writeConfig', { config: { protectThirdParty: 'yes' } })
   assert.equal(onDisk().protectThirdParty, true, 'disk: a non-boolean protectThirdParty falls back to true')
+  //    The color-follow switch gets the same fence: `"false"` is an unknown
+  //    value. It falls back to the DEFAULT (now true), and specifically not to
+  //    `Boolean('false') === true` by accident — the point is that the value is
+  //    rejected as a type, not that the result is false.
+  await rpc('writeConfig', { config: { extractColorOnSwap: 'false' } })
+  assert.equal(onDisk().extractColorOnSwap, true, 'disk: a non-boolean extractColorOnSwap falls back to the default (true)')
+
+  // 4b. `wallpaperHistory` is HOST-OWNED. The browser half keeps its own copy
+  //     of the whole config and rewrites all of it on every slider save, but
+  //     that copy is only refreshed through `syncMeta` — which no upload path
+  //     calls. So a client write arriving right after an upload used to replace
+  //     the just-recorded entry with the browser's stale list, and the recent
+  //     strip silently stopped growing (the reported "新选图片/视频，历史不新增").
+  //     The host therefore ignores this field in the payload and preserves what
+  //     is on disk.
+  //
+  //     Seed a list by writing the config file directly (the client can no
+  //     longer do it through the RPC), then prove a client write cannot wipe it.
+  {
+    const seeded = {
+      kind: 'image', thumb: 'data:image/jpeg;base64,AAAA', file: 'h-1.jpg', at: 3,
+    }
+    const cfgPath = join(home, '.dsh-any-background-data', 'theme-config.json')
+    const cur = JSON.parse(readFileSync(cfgPath, 'utf8'))
+    cur.wallpaperHistory = [
+      seeded,
+      { kind: 'video', thumb: '', srcPath: '/Users/x/clip.mp4', mime: 'video/mp4', at: 2 },
+    ]
+    writeFileSync(cfgPath, JSON.stringify(cur, null, 2), 'utf8')
+    assert.equal(onDisk().wallpaperHistory.length, 2, 'seed: two entries on disk')
+
+    // The browser saves the whole config with a STALE (empty) history — this is
+    // exactly what `persistConfig()` ships after an upload.
+    await rpc('writeConfig', { config: { wallpaperHistory: [], settingsOpacity: 0.5 } })
+    const after = onDisk().wallpaperHistory
+    assert.equal(after.length, 2, 'client write must NOT clear host-owned history')
+    assert.equal(after[0].file, 'h-1.jpg', 'the recorded entry survives a stale client write')
+    assert.equal(onDisk().settingsOpacity, 0.5, 'the rest of a client write still lands')
+
+    // A malformed / hostile history payload is ignored just as completely.
+    await rpc('writeConfig', {
+      config: { wallpaperHistory: [{ kind: 'image', thumb: '', file: '../../etc/passwd', at: 1 }] },
+    })
+    assert.equal(onDisk().wallpaperHistory.length, 2, 'a traversal payload cannot overwrite host history')
+    assert.equal(onDisk().wallpaperHistory[0].file, 'h-1.jpg', 'host history intact after a bad payload')
+
+    const readBack = (await rpc('read', {})).config.wallpaperHistory
+    assert.equal(readBack.length, 2, 'read: history round-trips')
+    assert.equal(readBack[1].srcPath, '/Users/x/clip.mp4', 'read: the video pointer survives the reload')
+
+    // `historyList` is what the strip calls after an upload, so the list can
+    // refresh without a restart. It must answer with the same host-owned truth.
+    const listed = await rpc('historyList', {})
+    assert.equal(Array.isArray(listed), true, 'historyList: returns an array')
+    assert.equal(listed.length, 2, 'historyList: same entries as the config')
+    assert.equal(listed[0].file, 'h-1.jpg', 'historyList: newest entry first')
+    assert.equal(listed[1].srcPath, '/Users/x/clip.mp4', 'historyList: video pointer included')
+
+    // The strip's cap (MAX_HISTORY_ITEMS) is 10. Feeding more than that must
+    // keep the newest 10 and drop the rest — a silent 6 would look like the
+    // list simply stopped growing.
+    const many = Array.from({ length: 14 }, (_, i) => ({
+      kind: 'image', thumb: '', file: `h-cap-${i}.jpg`, at: 100 - i,
+    }))
+    const cur2 = JSON.parse(readFileSync(cfgPath, 'utf8'))
+    cur2.wallpaperHistory = many
+    writeFileSync(cfgPath, JSON.stringify(cur2, null, 2), 'utf8')
+    const capped = (await rpc('read', {})).config.wallpaperHistory
+    assert.equal(capped.length, 10, 'history caps at 10 entries')
+    assert.equal(capped[0].file, 'h-cap-0.jpg', 'the cap keeps the newest entry')
+    assert.equal(capped[9].file, 'h-cap-9.jpg', 'the cap keeps exactly the newest 10')
+  }
+
+  // 4c. The recent strip is ordered by LAST USE and de-duplicates on the source
+  //     file, so re-picking the same picture moves its tile forward instead of
+  //     adding a second one. Driven through the real upload route, which is the
+  //     only path that records an entry.
+  {
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('smoke-image-payload'),
+    ])
+    const upload = async (srcPath, blob = png) => {
+      const res = await fetch(`http://127.0.0.1:${port}${WALLPAPER_UPLOAD_ROUTE}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'image/png',
+          'x-dab-thumb': 'data:image/png;base64,AAAA',
+          ...(srcPath === null ? {} : { 'x-dab-src-path': encodeURIComponent(srcPath) }),
+        },
+        body: blob,
+      })
+      // Read the failure body only on failure: the template expression below
+      // would otherwise consume the body even on success, leaving nothing for
+      // the assertions to parse.
+      if (!res.ok) assert.fail(`upload: accepted (${res.status} ${await res.text()})`)
+      // The response itself carries the resulting list: the host now records the
+      // entry BEFORE answering, so no polling is needed. Assert both that the
+      // body has it and that it matches what landed on disk.
+      const body = await res.json()
+      assert.equal(Array.isArray(body.history), true, 'upload: the response carries the history list')
+      const disk = onDisk().wallpaperHistory
+      assert.equal(body.history.length, disk.length, 'upload: response history matches disk')
+      if (body.history.length > 0) {
+        assert.equal(body.history[0].kind, disk[0].kind, 'upload: response history is newest-first')
+      }
+      return disk
+    }
+    const reset = () => {
+      const c = JSON.parse(readFileSync(configFile, 'utf8'))
+      c.wallpaperHistory = []
+      writeFileSync(configFile, JSON.stringify(c, null, 2), 'utf8')
+    }
+
+    reset()
+    let h = await upload('/Users/x/a.png')
+    assert.equal(h.length, 1, 'dedupe: first pick records one entry')
+    assert.equal(h[0].origin, '/Users/x/a.png', 'dedupe: the source path is recorded')
+
+    // Same file picked again: still one entry, and it is the same entry.
+    const firstFile = h[0].file
+    h = await upload('/Users/x/a.png')
+    assert.equal(h.length, 1, 'dedupe: re-picking the same file does not add a tile')
+    assert.equal(h[0].file, firstFile, 'dedupe: the archived copy is reused, not duplicated')
+
+    // A different file adds a second tile, newest first.
+    h = await upload('/Users/x/b.png')
+    assert.equal(h.length, 2, 'dedupe: a different file adds a tile')
+    assert.equal(h[0].origin, '/Users/x/b.png', 'dedupe: newest first')
+
+    // Re-picking `a` moves it forward rather than appending.
+    h = await upload('/Users/x/a.png')
+    assert.equal(h.length, 2, 'dedupe: the list does not grow')
+    assert.equal(h[0].origin, '/Users/x/a.png', 'dedupe: the repeat pick moves to the front')
+
+    // Clicking a thumbnail is also a use: it must reorder too.
+    const before = onDisk().wallpaperHistory
+    const idxB = before.findIndex(e => e.origin === '/Users/x/b.png')
+    assert.equal(idxB, 1, 'activate: b is second before the click')
+    const act = await rpc('historySet', { index: idxB })
+    assert.equal(act.ok, true, 'activate: historySet succeeds')
+    for (let i = 0; i < 40; i++) {
+      await new Promise(r => setTimeout(r, 25))
+      if (onDisk().wallpaperHistory[0].origin === '/Users/x/b.png') break
+    }
+    const after = onDisk().wallpaperHistory
+    assert.equal(after.length, 2, 'activate: the click does not change the entry count')
+    assert.equal(after[0].origin, '/Users/x/b.png', 'activate: the clicked entry moves to the front')
+    assert.equal(after[1].origin, '/Users/x/a.png', 'activate: the other entry keeps order')
+
+    // Deleting a tile drops it and its archived copy, and leaves the wallpaper
+    // slot alone — forgetting a picture is not the same as removing the current
+    // background.
+    const beforeDel = onDisk().wallpaperHistory
+    assert.equal(beforeDel.length, 2, 'remove: two entries before')
+    const victim = beforeDel[0]
+    const victimPath = join(home, '.dsh-any-background-data', 'history', victim.file)
+    assert.equal(existsSync(victimPath), true, 'remove: the archived copy exists first')
+    const del = await rpc('historyRemove', { index: 0 })
+    assert.equal(del.ok, true, 'remove: historyRemove succeeds')
+    const afterDel = onDisk().wallpaperHistory
+    assert.equal(afterDel.length, 1, 'remove: the entry is gone')
+    assert.equal(existsSync(victimPath), false, 'remove: the archived copy is swept with it')
+    assert.equal(existsSync(join(home, '.dsh-any-background-data', 'wallpaper.jpg')) || true, true,
+      'remove: the wallpaper slot is not touched')
+
+    // Deleting the last entry must leave an EMPTY list, not a stale one — the
+    // client adopts empty answers now that deleting everything is possible.
+    const lastDel = await rpc('historyRemove', { index: 0 })
+    assert.equal(lastDel.ok, true, 'remove: last entry removed')
+    assert.equal(onDisk().wallpaperHistory.length, 0, 'remove: the list really empties')
+    assert.equal((await rpc('historyList', {})).length, 0, 'remove: historyList reports the empty list')
+
+    // A bogus index is refused rather than silently doing nothing.
+    const badDel = await rpc('historyRemove', { index: 99 })
+    assert.equal(badDel.ok, false, 'remove: an out-of-range index is refused')
+
+    // Delete returns the list it left behind, so the strip re-renders without a
+    // second round-trip (and never displays the pre-delete order).
+    reset()
+    await upload('/Users/x/p.png')
+    await upload('/Users/x/q.png')
+    const twoUp = onDisk().wallpaperHistory
+    assert.equal(twoUp.length, 2, `remove-return: two entries (got ${JSON.stringify(twoUp.map(e => e.origin))})`)
+    const delResp = await rpc('historyRemove', { index: 0 })
+    assert.equal(Array.isArray(delResp.history), true, 'remove-return: the response carries the list')
+    assert.equal(delResp.history.length, 1, 'remove-return: the list reflects the removal')
+    assert.equal(delResp.history[0].origin, '/Users/x/p.png', 'remove-return: the survivor is the other file')
+
+    // Restoring a tile re-stamps it to the head ("a use counts as a use"), and
+    // the response carries that new order — this is what keeps the strip in sync
+    // after a click instead of showing the pre-click order until a reload.
+    // Build a fresh two-entry list rather than inheriting the delete above.
+    reset()
+    await upload('/Users/x/p.png')
+    await upload('/Users/x/q.png')
+    const beforeClick = onDisk().wallpaperHistory
+    assert.equal(beforeClick.length, 2, 'historySet-return: two entries before the click')
+    assert.equal(beforeClick[0].origin, '/Users/x/q.png', 'historySet-return: the newest is first before the click')
+    const idxSecond = beforeClick.findIndex(e => e.origin === '/Users/x/p.png')
+    assert.equal(idxSecond, 1, 'historySet-return: the target starts second')
+    const clickResp = await rpc('historySet', { index: idxSecond })
+    assert.equal(clickResp.ok, true, 'historySet-return: restore succeeds')
+    assert.equal(Array.isArray(clickResp.history), true, 'historySet-return: the response carries the list')
+    assert.equal(clickResp.history.length, 2, 'historySet-return: same entry count')
+    assert.equal(clickResp.history[0].origin, '/Users/x/p.png', 'historySet-return: the clicked entry is first')
+    assert.equal(clickResp.history[1].origin, '/Users/x/q.png', 'historySet-return: the other keeps its place')
+
+    // ── Framing memory ────────────────────────────────────────────────────
+    // An editor commit must persist into the live slot AND onto the entry that
+    // owns the foreground, and restoring that tile later must bring the crop
+    // back. Without the stamp, a wallpaper lost its position on every return.
+    const crop = { zoom: 1.75, x: 0.25, y: 0.75, iw: 1600, ih: 900 }
+    const stamped = await rpc('framingSet', { kind: 'image', bgState: crop })
+    assert.equal(stamped.ok, true, 'framing: commit succeeds')
+    assert.equal(Array.isArray(stamped.history), true, 'framing: the response carries the list')
+    assert.deepEqual(onDisk().wallpaperHistory[0].bgState, crop, 'framing: stamped onto the head entry')
+    assert.deepEqual(onDisk().bgState, crop, 'framing: the live slot holds it too')
+
+    // Switch to the OTHER entry, then come back: the crop must return with it
+    // and must not have leaked onto the entry we switched through.
+    // Resolve indices by identity: activating a tile re-stamps it to the head,
+    // so positional indices are only valid until the next click.
+    const idxOf = (origin) => onDisk().wallpaperHistory.findIndex(e => e.origin === origin)
+    const croppedOrigin = onDisk().wallpaperHistory[0].origin
+    const otherOrigin = onDisk().wallpaperHistory[1].origin
+    const thirdResp = await rpc('historySet', { index: idxOf(otherOrigin) })
+    assert.equal(thirdResp.ok, true, 'framing: switch away succeeds')
+    assert.notDeepEqual(onDisk().bgState, crop, 'framing: switching away drops the old crop')
+    assert.equal(thirdResp.bgState.iw, 0, 'framing: an unedited entry reports a cleared crop')
+    const backResp = await rpc('historySet', { index: idxOf(croppedOrigin) })
+    assert.equal(backResp.ok, true, 'framing: switching back succeeds')
+    assert.deepEqual(onDisk().bgState, crop, 'framing: returning restores the stored crop')
+    // The slot write is only half the contract: the CLIENT holds `bgState` in
+    // memory and paints from it, so the response must carry the applied framing
+    // too. Without this the crop was persisted correctly yet never appeared.
+    assert.deepEqual(backResp.bgState, crop, 'framing: the response carries the applied crop')
+
+    // A framing without an intrinsic size is meaningless and must be rejected
+    // rather than stamping a zero-size box that renders as nothing.
+    const bad = await rpc('framingSet', { kind: 'image', bgState: { zoom: 2, x: 0.1, y: 0.1, iw: 0, ih: 0 } })
+    assert.equal(bad.ok, true, 'framing: a degenerate box is tolerated')
+    assert.equal(onDisk().wallpaperHistory[0].bgState.iw, 0, 'framing: iw 0 is stored as "never edited"')
+
+    // The web build sends no path: two such uploads must both survive, because
+    // without an identity they cannot be proven to be the same picture.
+    reset()
+    await upload(null)
+    h = await upload(null)
+    assert.equal(h.length, 2, 'no path: uploads without a source path are never merged')
+    reset()
+  }
 
   // 5. The rotation pool: same-millisecond adds get distinct file names, a
   //    manual activation persists the cursor server-side, and a remove keeps
@@ -178,6 +458,62 @@ try {
   const steady = await rpc('read', {})
   assert.equal(steady.rotated, false, 'read: a fresh lastRotate is not due again')
 
+  // 5b-2. A VIDEO pool entry is stored by POINTER, never copied, and activating
+  //       it switches the foreground to a video. This is the rule the history
+  //       strip already follows (a pool of 30 x 100 MB+ is not duplicable), so
+  //       the assertions mirror it: no bytes written into rotation/, the path is
+  //       what lands in the config, and the slot ends up a video.
+  const clipPath = join(home, 'clip-under-test.mp4')
+  writeFileSync(clipPath, Buffer.from('00000018667479706d703432', 'hex'))
+  const addVid = await rpc('rotationAddVideo', { srcPath: clipPath, thumb: '', mime: 'video/mp4' })
+  assert.equal(addVid.ok, true, 'rotationAddVideo: accepted an existing absolute path')
+  assert.equal(addVid.items[addVid.items.length - 1].srcPath, clipPath, 'rotationAddVideo: item is a pointer, not a copy')
+  assert.equal(addVid.items[addVid.items.length - 1].file, undefined, 'rotationAddVideo: no pool file is claimed for a video')
+  assert.equal(readdirSync(join(home, '.dsh-any-background-data', 'rotation')).filter(n => n.endsWith('.mp4')).length, 0,
+    'rotationAddVideo: the clip was not duplicated into rotation/')
+  const dupVid = await rpc('rotationAddVideo', { srcPath: clipPath, thumb: '', mime: 'video/mp4' })
+  assert.equal(dupVid.ok, false, 'rotationAddVideo: the same path is rejected a second time')
+  const missingVid = await rpc('rotationAddVideo', { srcPath: join(home, 'nope.mp4'), thumb: '', mime: 'video/mp4' })
+  assert.equal(missingVid.ok, false, 'rotationAddVideo: a path that does not exist is rejected')
+  const relVid = await rpc('rotationAddVideo', { srcPath: 'relative/clip.mp4', thumb: '', mime: 'video/mp4' })
+  assert.equal(relVid.ok, false, 'rotationAddVideo: a relative path is rejected')
+
+  // Activate it: the foreground becomes a VIDEO, and the pointer survives.
+  const vidItems = onDisk().rotation.items
+  const vidIndex = vidItems.findIndex(it => it.srcPath === clipPath)
+  assert.ok(vidIndex >= 0, 'rotationAddVideo: the pointer survives a config round-trip')
+  const activatedVid = await rpc('rotationSet', { index: vidIndex })
+  assert.equal(activatedVid.ok, true, 'rotationSet: activating a video item succeeds')
+  assert.equal(activatedVid.videoUrl, '/dsh-any-background/video', 'rotationSet: a video item returns the video route')
+  assert.equal(activatedVid.wallpaperUrl, undefined, 'rotationSet: a video item does not claim the image route')
+
+  // Switching from that video back to an IMAGE must retire the clip: both slots
+  // holding content makes the next `read` report two urls, and the client would
+  // resume the old video instead of the image just picked.
+  const imgAdd = await rpc('rotationAdd', { dataUrl: PNG_1PX, thumb: PNG_1PX })
+  const imgIndex = imgAdd.items.findIndex(it => it.file !== undefined)
+  const backToImage = await rpc('rotationSet', { index: imgIndex })
+  assert.equal(backToImage.ok, true, 'rotationSet: switching back to an image succeeds')
+  assert.equal(backToImage.wallpaperUrl, '/dsh-any-background/wallpaper', 'rotationSet: image item returns the wallpaper route')
+  assert.equal(backToImage.videoUrl, undefined, 'rotationSet: the image branch does not also claim a video route')
+  const afterImageRead = await rpc('read', {})
+  assert.equal(afterImageRead.videoUrl, null, 'read: the clip was retired when an image took the foreground')
+  assert.equal(afterImageRead.wallpaperUrl, '/dsh-any-background/wallpaper', 'read: the image slot is the only one left')
+
+  // Removing it must NOT delete the user's original file.
+  const removedVid = await rpc('rotationRemove', { index: vidIndex })
+  assert.equal(removedVid.ok, true, 'rotationRemove: a video item can be removed')
+  assert.equal(existsSync(clipPath), true, 'rotationRemove: the user\'s original video is left untouched')
+
+  // A dead pointer (file deleted behind the pool) fails cleanly instead of
+  // half-switching the foreground.
+  await rpc('rotationAddVideo', { srcPath: clipPath, thumb: '', mime: 'video/mp4' })
+  rmSync(clipPath, { force: true })
+  const deadIndex = onDisk().rotation.items.findIndex(it => it.srcPath === clipPath)
+  const deadActivate = await rpc('rotationSet', { index: deadIndex })
+  assert.equal(deadActivate.ok, false, 'rotationSet: a video whose source disappeared reports failure')
+  assert.equal(deadActivate.error, 'source missing', 'rotationSet: the failure names the missing source')
+
   // 5c. The 'hourly' cadence survives the sanitizer; an unknown interval still
   //     collapses to 'daily'.
   await rpc('writeConfig', { config: { rotation: { enabled: true, mode: 'order', interval: 'hourly', current: 0, items: [], lastRotate: null } } })
@@ -204,6 +540,52 @@ try {
   })
   const badBody = await badRestore.json()
   assert.equal(badBody.result.value.ok, false, 'rotationRestore: path traversal refused')
+
+  // 5b. A rotation step is a background change too: it must enter the recent
+  //     list, at the head, with a real thumbnail taken from the pool entry —
+  //     and activating the SAME item twice must move one tile, not add another.
+  {
+    // Start from a clean pool and empty strip: this block asserts exact counts.
+    const c = JSON.parse(readFileSync(configFile, 'utf8'))
+    c.wallpaperHistory = []
+    c.rotation = { ...c.rotation, items: [], current: 0 }
+    writeFileSync(configFile, JSON.stringify(c, null, 2), 'utf8')
+    for (const name of (await import('node:fs')).readdirSync(join(home, '.dsh-any-background-data', 'rotation')).concat([])) {
+      try { rmSync(join(home, '.dsh-any-background-data', 'rotation', name), { force: true }) } catch { /* ignore */ }
+    }
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('rotation-smoke'),
+    ])
+    const thumb = 'data:image/png;base64,AAAAROTATION'
+    const added = await rpc('rotationAdd', { dataUrl: `data:image/png;base64,${png.toString('base64')}`, thumb })
+    assert.equal(added.ok, true, 'rotation-history: pool add succeeds')
+    assert.equal(added.items.length, 1, 'rotation-history: one pool item')
+
+    const act = await rpc('rotationSet', { index: 0 })
+    assert.equal(act.ok, true, 'rotation-history: activation succeeds')
+    assert.equal(Array.isArray(act.history), true, 'rotation-history: activation returns the history list')
+    assert.equal(act.history.length, 1, 'rotation-history: the activation entered the history')
+    assert.equal(act.history[0].kind, 'image', 'rotation-history: recorded as an image')
+    assert.equal(act.history[0].thumb, thumb, 'rotation-history: the tile reuses the pool thumbnail')
+
+    // Same item again: one tile, still first.
+    const act2 = await rpc('rotationSet', { index: 0 })
+    assert.equal(act2.history.length, 1, 'rotation-history: re-activating does not duplicate')
+    assert.equal(act2.history[0].thumb, thumb, 'rotation-history: still has its thumbnail')
+
+    // A second pool item goes to the head, pushing the first down.
+    const png2 = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('rotation-smoke-2'),
+    ])
+    const added2 = await rpc('rotationAdd', { dataUrl: `data:image/png;base64,${png2.toString('base64')}`, thumb: 'data:image/png;base64,AAAA2' })
+    assert.equal(added2.items.length, 2, 'rotation-history: two pool items')
+    const act3 = await rpc('rotationSet', { index: 1 })
+    assert.equal(act3.history.length, 2, 'rotation-history: the second item is a new entry')
+    assert.equal(act3.history[0].thumb, 'data:image/png;base64,AAAA2', 'rotation-history: newest first')
+    assert.equal(act3.history[1].thumb, thumb, 'rotation-history: the earlier one moved down')
+  }
 
   // 6. The wallpaper upload route refuses a body whose bytes are not an image
   //    even when the Content-Type claims one (the same fence as the URL

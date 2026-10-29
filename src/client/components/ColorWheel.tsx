@@ -1,9 +1,13 @@
 import { useRef, useState, useEffect, useCallback, memo } from 'react'
 
-const WHEEL_SIZE = 220
+// 200px, kept 1:1 with the displayed size (no CSS scaling of the bitmap — a
+// 220px bitmap stretched to fit once made the ring visibly soft). The radii are
+// scaled by the same factor as the canvas so the ring keeps its proportions:
+// 106/220 and 82/220 of the original size.
+const WHEEL_SIZE = 200
 const CX = WHEEL_SIZE / 2
-const RING_OUTER = 106
-const RING_INNER = 82
+const RING_OUTER = Math.round((106 / 220) * WHEEL_SIZE)
+const RING_INNER = Math.round((82 / 220) * WHEEL_SIZE)
 // Square inscribed in the ring's inner circle: half-side = RING_INNER / √2,
 // so the four corners sit exactly on the inner edge of the hue ring. The
 // exact (un-rounded) value keeps the corners tangent to the ring — a rounded

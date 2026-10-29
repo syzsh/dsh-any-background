@@ -2277,9 +2277,17 @@ export function onColorAdopted(cb: (hsl: [number, number, number]) => void): () 
 }
 
 /** Apply the theme color: use the saved pick directly, or fall back to
- *  extracting a dominant color from the current wallpaper. */
-export function applyThemeColor(): void {
-  if (rHasColor()) {
+ *  extracting a dominant color from the current wallpaper.
+ *
+ *  `force` re-extracts even when a color is already stored. Every CALLER that
+ *  is really "a different wallpaper just arrived" (manual upload / URL / video,
+ *  an automatic rotation step) decides that itself from `rExtractColorOnSwap()`
+ *  and passes it in — this function deliberately does not read the switch, so
+ *  boot restore and type switches keep their own semantics (a type switch may
+ *  land on the very same picture at the very same framing; re-decoding it would
+ *  only re-derive an identical color). */
+export function applyThemeColor(force = false): void {
+  if (!force && rHasColor()) {
     applyWp()
     return
   }
@@ -2295,7 +2303,8 @@ export function applyThemeColor(): void {
     void extractWallpaperColor(url, st).then(hsl => {
       // A swap during the decode (upload / rotation) points every URL-keyed
       // cache at the new picture; only adopt the color when this wallpaper is
-      // still the active one.
+      // still the active one. A re-extract that decodes to nothing
+      // (a gray frame) keeps the previous color rather than clearing it.
       if (hsl && rWp() === url) {
         cfg.color = hsl
         // The listener runs before applyWp so the freshly registered skin and
@@ -3319,14 +3328,12 @@ function applyImageWp(url: string): void {
   }
   if (mode === 'fit') {
     wpEl!.style.backgroundRepeat = 'no-repeat'
-    if (bg.iw > 0) {
+    const framing = framingBox(mode, bg)
+    if (framing !== null) {
       // Contain-fit at zoom with the image center pinned to the committed
       // fractional viewport point, so the framed region survives viewport changes.
-      const fit = Math.min(window.innerWidth / bg.iw, window.innerHeight / bg.ih)
-      const w = bg.iw * fit * bg.zoom
-      const h = bg.ih * fit * bg.zoom
-      wpEl!.style.backgroundSize = `${w}px ${h}px`
-      wpEl!.style.backgroundPosition = `${bg.x * window.innerWidth - w / 2}px ${bg.y * window.innerHeight - h / 2}px`
+      wpEl!.style.backgroundSize = `${framing.w}px ${framing.h}px`
+      wpEl!.style.backgroundPosition = `${framing.left}px ${framing.top}px`
     } else {
       // Fresh image: match the editor's initial centered contain view.
       wpEl!.style.backgroundSize = 'contain'
@@ -3334,8 +3341,14 @@ function applyImageWp(url: string): void {
     }
   } else if (mode === 'fill') {
     wpEl!.style.backgroundRepeat = 'no-repeat'
-    wpEl!.style.backgroundSize = 'cover'
-    wpEl!.style.backgroundPosition = 'center'
+    const framing = framingBox(mode, bg)
+    if (framing !== null) {
+      wpEl!.style.backgroundSize = `${framing.w}px ${framing.h}px`
+      wpEl!.style.backgroundPosition = `${framing.left}px ${framing.top}px`
+    } else {
+      wpEl!.style.backgroundSize = 'cover'
+      wpEl!.style.backgroundPosition = 'center'
+    }
   } else if (mode === 'stretch') {
     wpEl!.style.backgroundRepeat = 'no-repeat'
     wpEl!.style.backgroundSize = '100% 100%'
@@ -3369,6 +3382,35 @@ function applyImageWp(url: string): void {
 /** Video wallpaper: a muted looping <video> inside the wallpaper layer.
  *  Placement modes map onto object-fit (tile has no video equivalent and
  *  falls back to cover). */
+/**
+ * The on-screen box for a committed framing, or null when nothing is committed
+ * (`iw` 0 = the editor has never run for this picture).
+ *
+ * The editor works in a CONTAIN-fit space (its preview is the whole picture,
+ * letterboxed). `fit` uses that box as-is; `fill` ("cover") must scale it up by
+ * the cover/contain ratio so the viewport stays fully covered. The pinned point
+ * (`x`,`y` as viewport fractions) lands at exactly the same screen position in
+ * both — only the surrounding visible area shrinks, which is what cover means.
+ *
+ * Every other mode derives its geometry from CSS alone and ignores framing.
+ *
+ * ONE implementation for images and videos: they used to have separate copies
+ * that drifted, and the video one never learned about `fill` at all — which is
+ * how a video's committed position ended up silently ignored.
+ */
+function framingBox(mode: string, bg: { zoom: number; x: number; y: number; iw: number; ih: number }):
+  { w: number; h: number; left: number; top: number } | null {
+  if (bg.iw <= 0 || bg.ih <= 0) return null
+  if (mode !== 'fit' && mode !== 'fill') return null
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const fit = Math.min(vw / bg.iw, vh / bg.ih)
+  const cover = mode === 'fill' ? Math.max(vw / bg.iw, vh / bg.ih) / fit : 1
+  const w = bg.iw * fit * bg.zoom * cover
+  const h = bg.ih * fit * bg.zoom * cover
+  return { w, h, left: bg.x * vw - w / 2, top: bg.y * vh - h / 2 }
+}
+
 function applyVideoWp(url: string): void {
   clearDynamicBg()
   ensureWpContainer()
@@ -3396,14 +3438,14 @@ function applyVideoWp(url: string): void {
   }
   const mode = rBgMode()
   const bg = rVideoBgState()
-  if (mode === 'fit' && bg.iw > 0) {
-    // Editor-committed box at contain-fit scale × zoom, centered on the
-    // fractional point; object-fit:fill stretches the frame into the box
-    // (same aspect ratio, so nothing distorts).
-    const fit = Math.min(window.innerWidth / bg.iw, window.innerHeight / bg.ih)
-    const w = bg.iw * fit * bg.zoom
-    const h = bg.ih * fit * bg.zoom
-    videoEl.style.cssText = `position:absolute;left:${bg.x * window.innerWidth - w / 2}px;top:${bg.y * window.innerHeight - h / 2}px;width:${w}px;height:${h}px;object-fit:fill;`
+  const framing = framingBox(mode, bg)
+  if (framing !== null) {
+    // Editor-committed box, centered on the fractional point; object-fit:fill
+    // stretches the frame into the box (same aspect ratio, so nothing
+    // distorts). `framingBox` applies the cover factor for `fill` too — the
+    // old `mode === 'fit'` test here is why a video's committed position was
+    // silently dropped under every other mode, including the default one.
+    videoEl.style.cssText = `position:absolute;left:${framing.left}px;top:${framing.top}px;width:${framing.w}px;height:${framing.h}px;object-fit:fill;`
   } else {
     videoEl.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-position:center;'
     videoEl.style.objectFit = mode === 'stretch' ? 'fill' : (mode === 'fill' || mode === 'tile') ? 'cover' : 'contain'
@@ -3575,14 +3617,4 @@ export function teardownWp(): void {
   if (centerEl !== null) centerEl.style.removeProperty('background')
   if (rightEl !== null) rightEl.style.removeProperty('background')
   stopWatchingParts()
-}
-
-/** Live wallpaper-opacity updates during slider drag (no full re-apply). */
-export function setWpOpacity(v: number): void {
-  if (wpEl) wpEl.style.opacity = String(v)
-}
-
-/** Live wallpaper-blur updates during slider drag (no full re-apply). */
-export function setWpBlur(v: number): void {
-  if (wpEl) wpEl.style.filter = v > 0 ? `blur(${v}px)` : 'none'
 }

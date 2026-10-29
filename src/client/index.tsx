@@ -6,10 +6,10 @@
  * lifting lives in the sibling modules (state/rpc/wallpaper/utils/components).
  */
 import { defineStore } from './runtime'
-import type { Ctx, RpcResultLike, BoundActions, ThemeSectionProps, PartOpacities, PartBlurs, PartStrokes, BackgroundType, GeneratedBgParams, ProfileAppearance, ProfileEntry, RotationItem, ScheduleConfig, SchemeOverride, UploadOutcome, StoreInstance } from './types'
+import type { Ctx, RpcResultLike, BoundActions, ThemeSectionProps, PartOpacities, PartBlurs, PartStrokes, BackgroundType, GeneratedBgParams, ProfileAppearance, ProfileEntry, RotationItem, ScheduleConfig, SchemeOverride, UploadOutcome, StoreInstance, HistoryEntry } from './types'
 import { NS, zh, en } from './i18n'
-import { cfg, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgState, adoptConfig, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rSchedule, rScheme, rColorScheme, rSchemeOverride, currentAppearance, applyAppearance } from './state'
-import { RPC_CHANNEL, VIDEO_SERVE_URL, FONT_SERVE_URL, fontServeUrl, initRpc, saveConfig, flushSave, loadPersisted, persistWallpaper, persistVideo, persistConfig, uploadVideo, uploadFont, removeFont as rpcRemoveFont, rotationAdd, rotationRemove, rotationActivate, rotationRestore, rotationFileUrl, setVideoFromUrl as rpcSetVideoFromUrl } from './rpc'
+import { cfg, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgState, adoptConfig, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rSchedule, rScheme, rColorScheme, rSchemeOverride, rExtractColorOnSwap, rWallpaperHistory, systemPrefersDark, currentAppearance, applyAppearance } from './state'
+import { RPC_CHANNEL, VIDEO_SERVE_URL, FONT_SERVE_URL, fontServeUrl, initRpc, saveConfig, flushSave, loadPersisted, persistWallpaper, persistVideo, persistConfig, uploadVideo, uploadFont, setFraming as rpcSetFraming, removeWallpaperHistory as rpcRemoveWallpaperHistory, removeFont as rpcRemoveFont, rotationAdd, rotationAddVideo, rotationRemove, rotationActivate, rotationRestore, rotationFileUrl, setVideoFromUrl as rpcSetVideoFromUrl, filePathOf, setFromHistory as rpcSetFromHistory, historyLiveness as rpcHistoryLiveness } from './rpc'
 import type { RotationPoolEntry } from './rpc'
 import { applyWp, teardownWp, applySettingsOverrides, applyPanelOverrides, applyStrokes, applyFontFace, watchParts, watchThemeResets, regenerateGeneratedBg, setBackgroundType, updateGeneratedBg, applyThemeColor, onGeneratedSnapshot, watchWallpaperDragQuality, clearThemeTokens, onVerdictApplied, onColorAdopted, LABEL_TOKENS, SETTINGS_PANEL_SEL } from './wallpaper'
 import { mountStaticStyles } from './host-compat/styles'
@@ -154,6 +154,28 @@ export function apply(ctx: Ctx): void {
   let colorRev = 0
   let bgRev = 0
   const colorTimerRef: { current: number | null } = { current: null }
+  // One-click: derive a theme color from the current background. Purely
+  // client-side — no RPC traffic; the sample is a 64×64 canvas. Defined ONCE
+  // and shared by the 「从背景提取主题色」 button (`extractColor` action) and the
+  // "recolor on wallpaper change" switch, so the two can never drift: video
+  // mode reads `rWp()`, which is the frame snapshot, and extracts through the
+  // video placement state.
+  const extractBackgroundColor = async (): Promise<boolean> => {
+    const url = rWp()
+    if (!url) return false
+    const st = cfg.backgroundType === 'video' ? rVideoBgState() : rBgState()
+    const hsl = await extractWallpaperColor(url, st)
+    if (!hsl) return false
+    cfg.color = hsl
+    registerCustom(hsl[0], hsl[1], hsl[2])
+    applyWp()
+    saveConfig()
+    const hsv = hslToHsv(hsl[0], hsl[1], hsl[2])
+    colorRev++
+    bound?.syncColor(hsv, colorRev)
+    return true
+  }
+
   const storeSpec = defineStore === null ? null : defineStore({
     init: () => ({
       url: null as string | null,
@@ -178,10 +200,11 @@ export function apply(ctx: Ctx): void {
         if (reload !== undefined) { d.regenerateOnReload = reload }
       },
       syncColor: (d: any, hsv: [number, number, number], r: number) => { if (r > d.colorRev) { d.color = hsv; d.colorRev = r } },
-      syncMeta: (d: any, profiles: ProfileEntry[], rotation: typeof cfg.rotation, schedule: typeof cfg.schedule, schemeOverride: SchemeOverride, activeProfile: string | null, r: number) => {
+      syncMeta: (d: any, profiles: ProfileEntry[], rotation: typeof cfg.rotation, schedule: typeof cfg.schedule, schemeOverride: SchemeOverride, activeProfile: string | null, r: number, history: typeof cfg.wallpaperHistory) => {
         if (r > d.metaRev) {
           d.profiles = profiles; d.rotation = rotation; d.schedule = schedule
           d.schemeOverride = schemeOverride; d.activeProfile = activeProfile; d.metaRev = r
+          if (Array.isArray(history)) d.wallpaperHistory = history
         }
       },
     },
@@ -226,21 +249,38 @@ export function apply(ctx: Ctx): void {
    *  color extraction) and the brightness verdict follows it. The stale guard
    *  skips a capture whose video was swapped out from under it (another
    *  upload or a rotation switch landing mid-decode). */
-  const captureAndApplyVideo = (url: string | null): void => {
-    if (url === null) return
-    void captureVideoSnapshot(url).then(snap => {
+  /** Capture the video's preview frame and publish it as the display URL, then
+   *  — when `recolor` — run the SAME extractor the 「从背景提取主题色」 button
+   *  runs, so video swaps get exactly the button's behaviour (frame snapshot
+   *  through the video placement state) instead of a second implementation.
+   *
+   *  `recolor` is the switch decision, taken by the caller before this async
+   *  capture starts. It has to fire HERE rather than from a follow-up poll:
+   *  `setWpVideoUrl` does NOT clear `wpVideoSnapshot`, so until this capture
+   *  resolves `rWp()` still returns the PREVIOUS clip's frame (or null on the
+   *  first clip) — a poller started right after the swap would read the stale
+   *  frame or bail on null, which is why video swaps never recolored. */
+  const captureAndApplyVideo = (url: string | null, recolor = false): Promise<string | null> => {
+    if (url === null) return Promise.resolve(null)
+    const snapP = captureVideoSnapshot(url)
+    void snapP.then(snap => {
       if (rWpVideo() !== url) return
       setWpVideoSnapshot(snap)
-      applyThemeColor()
+      // Not applyThemeColor(): recolor reuses the button's extractor verbatim.
+      if (recolor) void extractBackgroundColor()
+      else applyThemeColor()
       syncBg()
     })
+    // The captured frame is handed back so callers can reuse it instead of
+    // decoding the clip a second time (see the history thumbnail below).
+    return snapP
   }
 
   // ── Profiles / presets / scheme / rotation / schedule ────────────────────────
   let metaRev = 0
   const syncMetaNow = (): void => {
     metaRev++
-    bound?.syncMeta(rProfiles(), rRotation(), rSchedule(), rSchemeOverride(), cfg.activeProfile, metaRev)
+    bound?.syncMeta(rProfiles(), rRotation(), rSchedule(), rSchemeOverride(), cfg.activeProfile, metaRev, rWallpaperHistory())
   }
 
   /** Apply an appearance snapshot (profile or built-in preset) to the whole
@@ -269,9 +309,80 @@ export function apply(ctx: Ctx): void {
     applyAppearanceLive(entry.config)
     cfg.activeProfile = id
     applyWp()
+    // Applying a profile REPLACES the theme color with the one the profile was
+    // saved with -- unless 「自动提取主题色」 is on, in which case the current
+    // background is the authority and the profile must not leave a stale color
+    // behind. Same funnel every other recolor path uses (`extractBackgroundColor`
+    // via `applyThemeColor`), never a second copy of the extraction logic.
+    // Fired AFTER applyWp so the tokens and wallpaper are already the applied
+    // ones when the extractor reads the background. Deliberately NOT awaited:
+    // the click must return now, and `extractBackgroundColor` persists its own
+    // result when the extraction lands (so the later write wins on color).
+    if (rExtractColorOnSwap()) void extractBackgroundColor()
     persistConfig()
     syncMetaNow()
     return true
+  }
+
+  // ── Theme-color-follows-wallpaper switch ────────────────────────────────────
+  // One decision, shared by every path that swaps in a different picture. The
+  // switch is opt-in (default false), so by default a swap keeps the color the
+  // user already has — exactly the behaviour every release through v0.4.2 had on
+  // the manual paths, while the rotation below has always replaced it. Reading
+  // it here (not inside applyThemeColor) keeps boot restore and type switches on
+  // their own terms.
+  const wantsColorResync = (): boolean => rExtractColorOnSwap()
+
+  /** Switch the theme to image mode against an already-persisted wallpaper.
+   *  Shared by the `setWpFromServer` action and the recent-strip restore, so the
+   *  two can never diverge (see the original comment on the action). */
+  const applyServerWallpaper = (u: string | null, keepFraming = false): void => {
+    cfg.backgroundType = 'image'
+    // Retain the upload in its own slot so type switches never lose it.
+    // The generated-background brightness verdict stops applying here.
+    setBgDark(null)
+    setWpImageUrl(u)
+    // Mirror the same rev'd URL so wpUrl and the display never diverge.
+    setWpUrl(rWpImage())
+    // A fresh picture carries no crop, so the slot is cleared by default. A
+    // RESTORE passes `keepFraming` because the caller has already put the
+    // remembered crop into `cfg.bgState` — clearing it here is what silently
+    // discarded a history entry's saved position on every activation.
+    if (!keepFraming) setBgState({ ...DEFAULT_CONFIG.bgState })
+    if (u === null) {
+      // Removing the background clears the stored video as well.
+      setWpVideoUrl(null, null)
+      void persistVideo(null)
+      persistWallpaper(null)
+    }
+    // A fresh upload / URL / activation is a different picture: follow it
+    // when the switch is on (removal leaves no picture to follow). Reuses
+    // the button's extractor when on; the plain apply otherwise.
+    if (u !== null && wantsColorResync()) void extractBackgroundColor()
+    applyThemeColor()
+    syncBg()
+  }
+
+  /**
+   * Pull the recent strip from the host and publish it.
+   *
+   * The host archives the entry AFTER the upload response has been sent, so the
+   * list is not ready the instant the upload resolves. Retry a few times over a
+   * short window rather than requiring a restart — this only runs after an
+   * upload, so the cost is nil when nothing is happening.
+   */
+  /**
+   * Publish the strip exactly as the host just reported it.
+   *
+   * The upload responses carry the resulting list (the host records the entry
+   * before answering), so this is a plain assignment — no polling, and therefore
+   * nothing that can land after a later action and overwrite it with a stale or
+   * shuffled order. The host already de-duplicated and put the newest first.
+   */
+  const setHistory = (list: HistoryEntry[] | undefined): void => {
+    if (list === undefined) return
+    cfg.wallpaperHistory = list
+    syncMetaNow()
   }
 
   // ── Wallpaper rotation ───────────────────────────────────────────────────────
@@ -296,25 +407,82 @@ export function apply(ctx: Ctx): void {
     const rot = rRotation()
     if (idx < 0 || idx >= rot.items.length) return false
     const r = await rotationActivate(idx)
-    if (!r.ok || !r.wallpaperUrl) {
+    // A pool item is EITHER an image or a video, and the server answers with
+    // exactly one of the two keys. Testing `wallpaperUrl` alone made every
+    // video entry look like a failure: the server had already switched the
+    // foreground and recorded the history, but this function bailed out at the
+    // guard, so the click appeared to do nothing at all.
+    const isVideo = r.ok && r.wallpaperUrl === undefined && r.videoUrl !== undefined
+    if (!r.ok || (!isVideo && r.wallpaperUrl === undefined)) {
       console.warn('dsh-any-background: rotation activate failed', r.error)
       return false
     }
-    // The server already persisted the bytes into the wallpaper slot; mirror
-    // setWpFromServer's state switch (bound is not initialized yet here).
-    cfg.backgroundType = 'image'
-    setBgDark(null)
-    setWpImageUrl(r.wallpaperUrl)
-    setWpUrl(rWpImage())
-    setBgState({ ...DEFAULT_CONFIG.bgState })
+    const item = rot.items[idx]
     cfg.rotation = { ...rot, current: idx, lastRotate: auto || rot.lastRotate === null ? new Date().toISOString() : rot.lastRotate }
+    // The server already persisted the bytes into the right slot (image or
+    // video); mirror setWpFromServer's state switch (bound is not initialized
+    // yet here).
+    setBgDark(null)
+    if (isVideo) {
+      // Same three steps `setVideoFromUrl` takes: the type decides the DOM
+      // branch, the snapshot is cleared so the capture cannot read the previous
+      // clip's frame, and the crop resets because the saved pick describes the
+      // old background.
+      cfg.backgroundType = 'video'
+      setWpUrl(null)
+      cfg.videoBgState = { ...DEFAULT_CONFIG.bgState }
+      // Clear the snapshot BEFORE the URL: `rWp()` returns it in video mode, and
+      // until the new clip's frame is captured it would otherwise be the
+      // PREVIOUS clip's frame -- exactly the stale-reading trap AGENTS §2-J
+      // records for video recoloring.
+      setWpVideoSnapshot(null)
+      setWpVideoUrl(r.videoUrl!, item?.mime ?? null)
+      applyWp()
+      // Recolor from the NEW clip's own frame. `captureAndApplyVideo` writes the
+      // snapshot before extracting, which is the ordering the extractor needs
+      // (see AGENTS §2-J); calling `applyThemeColor` here instead would read the
+      // stale snapshot.
+      captureAndApplyVideo(rWpVideo(), wantsColorResync())
+    } else {
+      cfg.backgroundType = 'image'
+      setWpVideoUrl(null, null)
+      setWpImageUrl(r.wallpaperUrl!)
+      setWpUrl(rWpImage())
+      setBgState({ ...DEFAULT_CONFIG.bgState })
+      // The video branch above already calls this; the image branch used not
+      // to, and that is exactly why clicking an IMAGE in the pool did nothing
+      // visible: every state variable moved (type, url, crop) but nothing ever
+      // re-rendered the layer, so the old wallpaper stayed on screen until some
+      // other action happened to call applyWp. Videos looked fine, which is what
+      // made this read as a video-only problem.
+      applyWp()
+    }
     // The picture just switched, so any saved pick describes the old wallpaper:
     // extract once from the new one to re-adapt (placement state matches the
     // previous image, so a size mismatch makes the extractor fall back to the
     // whole picture — the desired behavior for a fresh wallpaper).
-    if (cfg.backgroundType === 'image') await adoptWallpaperColor(rWp()!)
-    applyThemeColor()
+    //
+    // Gated ONLY by the switch, never by `auto`. The previous `auto &&` meant a
+    // manual pick (clicking a pool thumbnail, or 「立即切换」) left the theme
+    // color on the OLD picture while an automatic step recolored — the exact
+    // opposite of "换背景时自动取色". A manual switch is still a background
+    // change, so it extracts too. The one case that stays out is a boot
+    // restore, which arrives here as `auto` and re-extracts harmlessly.
+    if (!isVideo && wantsColorResync() && cfg.backgroundType === 'image') {
+      // Capture the URL ONCE and hand it to both the extractor and
+      // adoptWallpaperColor: `setWpImageUrl` cache-busts on a module counter that
+      // can move on the very next statement, and the adopt guard compares the
+      // URL it was given with `rWp()` — a re-read here would make every
+      // comparison fail and swallow the color as a stale one.
+      const url = rWp()
+      if (url !== null) await adoptWallpaperColor(url)
+    }
+    // A video recolors from its captured frame above; an image recolors here.
+    if (!isVideo) applyThemeColor()
     syncBg()
+    // A rotation step is a background change, so the host folded it into the
+    // recent list before answering; adopt that list in the same step.
+    setHistory(r.history)
     saveConfig()
     syncMetaNow()
     return true
@@ -350,6 +518,10 @@ export function apply(ctx: Ctx): void {
     return cur >= night && cur < day
   }
 
+  // Last known OS dark-mode verdict, so the 30 s tick only repaints on a flip.
+  // `null` = not observed yet: the first tick adopts the current value without
+  // forcing a rebuild (boot already applied the palette).
+  let lastSystemDark: boolean | null = null
   const scheduleTick = (): void => {
     // Rotation re-checks on every tick, not only on reload: an 'hourly'
     // cadence now actually advances while the page stays open. Time-based
@@ -357,6 +529,17 @@ export function apply(ctx: Ctx): void {
     // does it inside `read`; rotationDue is always true for it), so the
     // tick must not drive it or the wallpaper flips every 30 s.
     if (sharedRotationAdvancesLive(rRotation())) void maybeRotate()
+    // 'system' scheme: the OS flip must repaint even when no day/night schedule
+    // is enabled, so this sits BEFORE the schedule's early return. Re-applying
+    // only on an actual change keeps the 30 s tick from rebuilding the palette
+    // every time it fires.
+    if (rSchemeOverride() === 'system') {
+      const want = systemPrefersDark()
+      if (want !== lastSystemDark) {
+        lastSystemDark = want
+        applyThemeColor()
+      }
+    }
     const sc = rSchedule()
     if (!sc.enabled) return
     // Both steps are optional: `matchMedia?.(…)` alone still throws on the
@@ -521,7 +704,7 @@ export function apply(ctx: Ctx): void {
     // upload's outcome is returned so the panel can report a refusal: a video
     // that streams to disk but is refused (oversized) still plays locally and
     // would otherwise look saved.
-    const playVideoFromBlob = (blob: Blob, mime: string | null): Promise<UploadOutcome> => {
+    const playVideoFromBlob = (blob: Blob, mime: string | null, srcFile: File | null = null): Promise<UploadOutcome> => {
       const localUrl = URL.createObjectURL(blob)
       cfg.backgroundType = 'video'
       setWpUrl(null)
@@ -529,11 +712,32 @@ export function apply(ctx: Ctx): void {
       setWpVideoUrl(localUrl, mime ?? blob.type ?? 'video/mp4')
       applyWp()
       syncBg()
-      captureAndApplyVideo(rWpVideo())
-      return uploadVideo(blob, mime ?? blob.type ?? 'video/mp4').then(outcome => {
-        if (outcome.ok) persistConfig()
-        return outcome
-      })
+      // A picked / imported clip is a different picture: the capture below
+      // recolors from its own frame when the switch is on.
+      const snapP = captureAndApplyVideo(rWpVideo(), wantsColorResync())
+      // The recent strip needs a thumbnail and (on the desktop shell) the
+      // original's path. Both are produced here, before the upload, because
+      // the node half has no image decoder and never sees the file path.
+      //
+      // The thumbnail is derived from the frame we JUST captured for the
+      // background preview — not from a second <video> pass. `makeThumb` alone
+      // cannot work here (an <img> cannot decode a video, so it yielded '' and
+      // every video entry rendered thumbless), and re-decoding the clip just to
+      // shrink one frame costs a full seek, which can stall on some decoders.
+      const thumbP = snapP
+        .then(snap => (snap === null ? null : makeThumb(snap, 96)))
+        .then(t => t ?? '')
+        .catch(() => '')
+      return Promise.all([thumbP, Promise.resolve(filePathOf(srcFile))]).then(([thumb, srcPath]) =>
+        uploadVideo(blob, mime ?? blob.type ?? 'video/mp4', srcPath, thumb).then(outcome => {
+          if (outcome.ok) {
+            persistConfig()
+            // The response carries the strip's new state (see setHistory).
+            setHistory(outcome.history)
+          }
+          return outcome
+        }),
+      )
     }
     // ── Custom interface font ────────────────────────────────────────────────
     // The file itself lives in the server-side font slot (see uploadFont); the
@@ -585,25 +789,18 @@ export function apply(ctx: Ctx): void {
       // (raw upload / URL download / rotation), so this only switches the theme
       // to image mode and points the display at the serve URL. null removes the
       // stored image and video.
-      setWpFromServer: (u: string | null) => {
-        cfg.backgroundType = 'image'
-        // Retain the upload in its own slot so type switches never lose it.
-        // The generated-background brightness verdict stops applying here.
-        setBgDark(null)
-        setWpImageUrl(u)
-        // Mirror the same rev'd URL so wpUrl and the display never diverge.
-        setWpUrl(rWpImage())
-        setBgState({ ...DEFAULT_CONFIG.bgState })
-        if (u === null) {
-          // Removing the background clears the stored video as well.
-          setWpVideoUrl(null, null)
-          void persistVideo(null)
-          persistWallpaper(null)
-        }
-        applyThemeColor()
-        syncBg()
+      setWpFromServer: (u: string | null, history?: HistoryEntry[]) => {
+        // A NEW picture has no crop of its own yet. `bgState` used to survive a
+        // swap, so the previous wallpaper's zoom/pan was silently applied to the
+        // next one. `applyServerWallpaper` clears the slot unless told to keep
+        // it; a history restore goes through `setFromHistory` instead, which
+        // pre-loads the remembered crop and passes `keepFraming`.
+        applyServerWallpaper(u)
+        // An upload's response carries the new strip state; adopt it in the same
+        // step as the wallpaper so the two can never disagree on screen.
+        if (history !== undefined) setHistory(history)
       },
-      setVideo: async (u: Blob | string | null, mime: string | null): Promise<UploadOutcome> => {
+      setVideo: async (u: Blob | string | null, mime: string | null, srcFile: File | null = null): Promise<UploadOutcome> => {
         setBgDark(null)
         if (u === null) {
           // Removing: clear the stored video and return to the image slot.
@@ -619,7 +816,7 @@ export function apply(ctx: Ctx): void {
         if (typeof u !== 'string') {
           // A picked file plays instantly from a local object URL while its raw
           // bytes stream to disk in the background — no upload + buffer wait.
-          return playVideoFromBlob(u, mime)
+          return playVideoFromBlob(u, mime, srcFile)
         }
         // Legacy data-URL string path: persist, then play from the serve URL.
         const ok = await persistVideo(u)
@@ -631,7 +828,8 @@ export function apply(ctx: Ctx): void {
         applyWp()
         saveConfig()
         syncBg()
-        captureAndApplyVideo(rWpVideo())
+        // A different clip: the capture recolors from its own frame.
+        captureAndApplyVideo(rWpVideo(), wantsColorResync())
         return { ok }
       },
       setBgType: (type: BackgroundType) => {
@@ -697,28 +895,17 @@ export function apply(ctx: Ctx): void {
         applyStoredFont()
         persistConfig()
       },
-      setWop: (v: number) => { cfg.wallpaperOpacity = v; applyWp(); syncBg(); saveConfig() },
-      setBl: (v: number) => { cfg.blur = v; applyWp(); syncBg(); saveConfig() },
       setSop: (v: number) => { cfg.settingsOpacity = v; applySettingsOverrides(v); saveConfig() },
       setPanelOp: (v: number) => { cfg.panelOpacity = v; applyPanelOverrides(v); saveConfig() },
-      // One-click: derive a theme color from the current wallpaper. Purely
-      // client-side — no RPC traffic; the sample is a 64×64 canvas.
-      extractColor: async (): Promise<boolean> => {
-        const url = rWp()
-        if (!url) return false
-        // Video mode extracts from the frame snapshot through the video's
-        // placement state (rWp already returns the snapshot there).
-        const st = cfg.backgroundType === 'video' ? rVideoBgState() : rBgState()
-        const hsl = await extractWallpaperColor(url, st)
-        if (!hsl) return false
-        cfg.color = hsl
-        registerCustom(hsl[0], hsl[1], hsl[2])
-        applyWp()
-        saveConfig()
-        const hsv = hslToHsv(hsl[0], hsl[1], hsl[2])
-        colorRev++
-        bound?.syncColor(hsv, colorRev)
-        return true
+      // The 「从背景提取主题色」 button: the shared extractor (see
+      // `extractBackgroundColor` above).
+      extractColor: (): Promise<boolean> => extractBackgroundColor(),
+      // Persist the "re-extract on wallpaper swap" switch. A behavior switch,
+      // so the write is immediate (no debounce to be cut off) and it never
+      // touches ProfileAppearance — restoring a look must not change it.
+      setExtractColorOnSwap: (v: boolean): void => {
+        cfg.extractColorOnSwap = v
+        persistConfig()
       },
       // Download the whole theme as dsh-any-theme.json: the config plus the
       // wallpaper data URL only when it is an uploaded image, and the video
@@ -769,6 +956,10 @@ export function apply(ctx: Ctx): void {
         if (rotItems.length > 0) {
           pool = []
           for (const it of rotItems) {
+            // A video entry carries no bytes of its own (pointer only), and
+            // inlining a 100 MB+ clip into an exported JSON theme is not an
+            // option. Its path travels in the config; the pool slot is skipped.
+            if (it.file === undefined) continue
             try {
               const blob = await fetch(rotationFileUrl(it.file)).then(r => {
                 if (!r.ok) throw new Error(`http ${r.status}`)
@@ -831,7 +1022,9 @@ export function apply(ctx: Ctx): void {
                 const live = ok ? VIDEO_SERVE_URL : video
                 setWpVideoUrl(live, cfg.videoMime)
                 applyWp()
-                captureAndApplyVideo(rWpVideo())
+                // The import brought a different clip: the capture recolors
+                // from its own frame.
+                captureAndApplyVideo(rWpVideo(), wantsColorResync())
               }
             } else {
               // Export lacked the video payload: fall back to no background.
@@ -914,6 +1107,34 @@ export function apply(ctx: Ctx): void {
         return true
       },
       applyProfile: (id: string): boolean => applyProfileById(id),
+      profileIsDirty: (id: string): boolean => {
+        const entry = rProfiles().find(p => p.id === id)
+        if (entry === undefined) return false
+        // Order-insensitive, key-complete comparison of the SAME bundle the
+        // apply button writes. Nested arrays (`color`, `strokes`) are compared
+        // structurally -- a JSON round-trip is enough for these primitives and
+        // avoids a hand-written deep equal that would silently miss a new field.
+        const now = currentAppearance()
+        const shape = (a: ProfileAppearance): string => JSON.stringify([
+          a.color, a.opacities, a.blurs, a.strokes, a.settingsOpacity,
+          a.wallpaperOpacity, a.blur, a.chatTextOpacity, a.trajectoryOpacity,
+          a.panelOpacity, a.producedOpacity, a.headerOpacity, a.headerBarOpacity,
+        ])
+        return shape(now) !== shape(entry.config)
+      },
+      updateProfile: (id: string): boolean => {
+        const before = rProfiles()
+        const entry = before.find(p => p.id === id)
+        if (entry === undefined) return false
+        // Overwrite the appearance only: the id stays (so it is still the active
+        // one) and the name stays (the card's title is not what 「更新」 edits).
+        cfg.profiles = before.map(p =>
+          p.id === id ? { ...p, config: currentAppearance(), createdAt: new Date().toISOString() } : p)
+        cfg.activeProfile = id
+        persistConfig()
+        syncMetaNow()
+        return true
+      },
       renameProfile: (id: string, name: string): boolean => {
         const trimmed = name.trim()
         if (!trimmed) return false
@@ -984,9 +1205,87 @@ export function apply(ctx: Ctx): void {
         persistConfig()
         syncMetaNow()
       },
+      // Re-install a recent wallpaper. The host does the file work (image: copy
+      // the archived copy; video: copy the original in from its path), then
+      // this applies the result like any other server-side swap: switch type,
+      // point the display at the serve URL, repaint.
+      commitFraming: async (kind: 'image' | 'video', st: { zoom: number; x: number; y: number; iw: number; ih: number }): Promise<void> => {
+        // Local first so the preview updates instantly, then let the host own
+        // the persisted truth (slot + the history entry's stored crop).
+        if (kind === 'video') cfg.videoBgState = st
+        else cfg.bgState = st
+        applyWp()
+        saveConfig()
+        const r = await rpcSetFraming(kind, st)
+        setHistory(r.history)
+      },
+      setFromHistory: async (index: number): Promise<boolean> => {
+        const r = await rpcSetFromHistory(index)
+        if (!r.ok) return false
+        if (r.videoUrl) {
+          setBgDark(null)
+          cfg.backgroundType = 'video'
+          setWpUrl(null)
+          // The host restored this clip's committed crop and returned it; adopt
+          // it BEFORE applying so the first paint is already framed. Resetting
+          // to the default here is what made a remembered position vanish.
+          cfg.videoBgState = r.bgState !== undefined ? { ...r.bgState } : { ...DEFAULT_CONFIG.bgState }
+          // The slot file changed under a fixed URL: rev it so <video> reloads.
+          setWpVideoUrl(r.videoUrl, cfg.videoMime ?? null)
+          applyWp()
+          syncBg()
+          captureAndApplyVideo(rWpVideo(), wantsColorResync())
+          // Restoring a tile is a USE: the host re-stamped it to the head and
+          // returned the new order, which this render is still displaying the
+          // old version of.
+          setHistory(r.history)
+          saveConfig()
+          return true
+        }
+        // The host cleared the video slot, so the image owns the foreground.
+        setWpVideoUrl(null, null)
+        // Same as above for images: take the restored crop first, so the
+        // "a new picture has no crop" reset inside setWpFromServer does not
+        // throw away the position the user saved for this one.
+        if (r.bgState !== undefined) cfg.bgState = { ...r.bgState }
+        applyServerWallpaper(r.wallpaperUrl ?? null, r.bgState !== undefined)
+        setHistory(r.history)
+        saveConfig()
+        return true
+      },
+      historyMissing: (): Promise<number[]> => rpcHistoryLiveness(),
       addRotationItems: async (files: File[]): Promise<boolean> => {
         let added = false
         for (const f of files) {
+          // Two storage strategies, chosen by kind exactly like the history
+          // strip: an image is copied into the pool, a video is stored by
+          // POINTER because the pool holds 30 items and a video is 100 MB+.
+          // A pointer needs the real path, which only the desktop shell can
+          // supply -- without it the file is skipped rather than half-added.
+          if (f.type.startsWith('video/')) {
+            const path = filePathOf(f)
+            // No path bridge (browser build) = no pointer to store. Skip the
+            // file rather than adding a pool entry that can never activate.
+            if (path === null) continue
+            // The host has no image decoder, so the tile picture has to come
+            // from here: decode one frame of the clip and shrink it. The blob
+            // URL is revoked in `finally` -- a 100 MB+ clip held alive would
+            // keep its bytes pinned in the renderer.
+            const objUrl = URL.createObjectURL(f)
+            let thumb = ''
+            try {
+              const snap = await captureVideoSnapshot(objUrl)
+              if (snap !== null) thumb = (await makeThumb(snap, 96)) ?? ''
+            } catch { /* tile stays unillustrated */ } finally {
+              URL.revokeObjectURL(objUrl)
+            }
+            const r = await rotationAddVideo(path, thumb, f.type)
+            if (r.ok && r.items !== undefined) {
+              cfg.rotation = { ...rRotation(), items: r.items as RotationItem[] }
+              added = true
+            }
+            continue
+          }
           if (!f.type.startsWith('image/')) continue
           const dataUrl = await readImgAsync(f)
           if (!dataUrl) continue
@@ -1019,10 +1318,21 @@ export function apply(ctx: Ctx): void {
         syncMetaNow()
         return true
       },
+      removeWallpaperHistory: async (index: number): Promise<boolean> => {
+        const r = await rpcRemoveWallpaperHistory(index)
+        // The response carries the list the removal left behind — no second
+        // round-trip, and no window in which the strip shows a stale order.
+        setHistory(r.history)
+        return r.ok
+      },
       rotateNow: async (): Promise<boolean> => {
         if (rRotation().items.length === 0) return false
         return applyRotationIndex(pickNextRotationIndex(), true)
       },
+      // Clicking a pool thumbnail: install that exact item instead of advancing
+      // the cursor. `auto` is false because a manual pick is not a scheduled
+      // rotation — it must not consume the shuffle sequence.
+      activateRotationItem: async (index: number): Promise<boolean> => applyRotationIndex(index, false),
       // Network video URL: the server streams it into the video slot; the
       // client switches to video mode and plays from the serve URL, then
       // captures the preview frame through the same path as local uploads.
@@ -1040,7 +1350,8 @@ export function apply(ctx: Ctx): void {
         applyWp()
         saveConfig()
         syncBg()
-        captureAndApplyVideo(rWpVideo())
+        // A different clip: the capture recolors from its own frame.
+        captureAndApplyVideo(rWpVideo(), wantsColorResync())
         return true
       },
     }
@@ -1059,8 +1370,13 @@ export function apply(ctx: Ctx): void {
     // props, so register nothing. The theme/wallpaper half above still works.
     console.error('dsh-any-background: settings panel disabled on this host (no store module)')
   } else {
+    // `order` drives the settings nav position (the host sorts ascending with
+    // `a.order - b.order`). Host built-ins occupy -10 (account) / 0 (general) /
+    // 10 (models) / 15 (plugins) / 20 (agent preset), so sitting one step below
+    // the first of them puts this section at the top while leaving the built-in
+    // ladder untouched.
     ctx.slots.inject('settings.section', () => ctx.slots.register({
-      name: 'settings.section', id: 'dsh-any-background', order: 35,
+      name: 'settings.section', id: 'dsh-any-background', order: -15,
       label: () => ctx.locale.bind(NS)('nav'),
       locale: NS, store, inject: sectionInject,
     }, ThemeSection as any))

@@ -199,9 +199,24 @@ function buildTokens(hue: number, sat: number, lit: number, scheme?: 'light' | '
   }
 }
 
+/**
+ * Parse `#rgb` / `#rrggbb` (the `#` is optional, case-insensitive) into 0-255
+ * channels, or null when the string is not a hex colour. Extracted from the
+ * inline copy that used to live in toRgba so HEX entry and token parsing cannot
+ * drift apart.
+ */
+export function hexToRgb(hex: string): [number, number, number] | null {
+  const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hex.trim())
+  if (!m) return null
+  let d = m[1]!
+  if (d.length === 3) d = d.split('').map(x => x + x).join('')
+  const n = parseInt(d, 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
 export function toRgba(c: string, a: number): string {
-  const hx = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(c.trim())
-  if (hx) { let d = hx[1]!; if (d.length === 3) d = d.split('').map(x => x + x).join(''); const n = parseInt(d, 16); return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})` }
+  const hxRgb = hexToRgb(c)
+  if (hxRgb) return `rgba(${hxRgb[0]},${hxRgb[1]},${hxRgb[2]},${a})`
   const rgb = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(c.trim())
   if (rgb) return `rgba(${rgb[1]},${rgb[2]},${rgb[3]},${a})`
   const hsl = /^hsla?\(\s*([\d.]+)\s*,\s*([\d.]+)%\s*,\s*([\d.]+)%/i.exec(c.trim())

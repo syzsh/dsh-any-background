@@ -111,7 +111,7 @@ export type BackgroundType = 'image' | 'video' | 'mesh' | 'shader' | 'pattern'
 export type BgMode = 'fit' | 'fill' | 'stretch' | 'tile' | 'center'
 
 /** Forced interface scheme: 'auto' derives light/dark from the color's lightness. */
-export type SchemeOverride = 'auto' | 'light' | 'dark'
+export type SchemeOverride = 'auto' | 'light' | 'dark' | 'system'
 
 /** Who owns the ink of the desktop caption strip's chrome — the native menubar
  *  (「应用 / 编辑」) and the sidebar's fixed caption controls.
@@ -155,9 +155,38 @@ export interface ProfileEntry {
 }
 
 /** One candidate wallpaper in the rotation pool (server-side file + thumbnail). */
+/**
+ * One rotation pool entry. Exactly one of the two pointers is set, mirroring
+ * the "recently used" strip: images are copied into the pool (`file`), videos
+ * keep only the absolute original path (`srcPath`) because a pool of 30 items
+ * x a 100 MB+ clip is not something to duplicate on disk.
+ *
+ * A `srcPath` item is only as alive as the user's file: it can be moved or
+ * deleted, so the UI must treat a missing source as a dead tile rather than a
+ * broken click.
+ */
 export interface RotationItem {
-  file: string
+  file?: string
+  srcPath?: string
+  mime?: string
   thumb: string
+}
+
+/** One recently used wallpaper in the strip under the preview. Exactly one
+ *  pointer is set: `file` is a copy kept under `history/` (images — a few
+ *  hundred KB, survives the original being moved), `srcPath` is the absolute
+ *  original path (videos — never copied, desktop-only because a browser cannot
+ *  expose a path). */
+export interface HistoryEntry {
+  kind: 'image' | 'video'
+  thumb: string
+  file?: string
+  srcPath?: string
+  mime?: string
+  /** Source path the file was picked from (desktop shell only). The host uses it
+   *  to recognise a repeat pick; the client only ever echoes it back. */
+  origin?: string
+  at: number
 }
 
 /** Wallpaper rotation pool + cadence. Advancing copies the chosen file into
@@ -280,6 +309,13 @@ export interface ThemeConfig {
    *  legible density. A behavior switch like `fontEnabled`, so it is not part of a
    *  profile's appearance snapshot. */
   protectThirdParty: boolean
+  /** Whether swapping the wallpaper (manual pick / URL / video / an automatic
+   *  rotation step) re-extracts the theme color from the new picture. A behavior
+   *  switch like `fontEnabled`, so it is not part of a profile's appearance
+   *  snapshot. Default false — see the host half's field comment. */
+  extractColorOnSwap: boolean
+  /** Recently used wallpapers (newest first, capped by the host half). */
+  wallpaperHistory: HistoryEntry[]
   /** Saved appearance profiles. */
   profiles: ProfileEntry[]
   /** Wallpaper rotation pool + cadence. */
@@ -305,6 +341,9 @@ export interface ThemeStoreState {
   /** Config metadata snapshot (profiles / rotation / schedule / scheme). */
   profiles: ProfileEntry[]
   rotation: RotationConfig
+  /** Recently used wallpapers (newest first); rides on `metaRev` since the host
+   *  owns the list. */
+  wallpaperHistory: HistoryEntry[]
   schedule: ScheduleConfig
   schemeOverride: SchemeOverride
   activeProfile: string | null
@@ -331,12 +370,18 @@ export interface ThemeSectionProps {
   setColor: (h: number, s: number, l: number) => void
   /** Point the wallpaper at a serve URL whose bytes are already persisted
    *  (raw upload / URL download / rotation). null removes the stored image. */
-  setWpFromServer: (url: string | null) => void
+  setWpFromServer: (url: string | null, history?: HistoryEntry[]) => void
+  /** Commit an editor crop: applied locally, persisted by the host, and stamped
+   *  onto the history entry that owns the foreground. */
+  commitFraming: (kind: 'image' | 'video', bgState: { zoom: number; x: number; y: number; iw: number; ih: number }) => Promise<void>
   /** Set/remove the background video. Prefers the raw Blob (streamed to
    *  disk over the binary upload route); a data URL string is the small-file
    *  legacy path through RPC. Resolves with the upload's outcome so the caller
-   *  can report a refusal (the local playback starts either way). */
-  setVideo: (source: Blob | string | null, mime: string | null) => Promise<UploadOutcome>
+   *  can report a refusal (the local playback starts either way).
+   *  `srcFile` is the picked File itself: the desktop shell can turn it into a
+   *  real path, which is what lets a video enter the recent strip WITHOUT
+   *  copying it. Pass `null` when the origin is not a local pick (import). */
+  setVideo: (source: Blob | string | null, mime: string | null, srcFile?: File | null) => Promise<UploadOutcome>
   setOps: (ops: PartOpacities) => void
   setBlurs: (blurs: PartBlurs) => void
   setStrokes: (strokes: PartStrokes) => void
@@ -347,8 +392,6 @@ export interface ThemeSectionProps {
   removeFont: () => void
   /** Toggle the stored custom font on/off without deleting it. */
   setFontEnabled: (v: boolean) => void
-  setWop: (v: number) => void
-  setBl: (v: number) => void
   setSop: (v: number) => void
   setPanelOp: (v: number) => void
   setBgType: (type: BackgroundType) => void
@@ -356,10 +399,20 @@ export interface ThemeSectionProps {
   regenerateBg: () => void
   setRegenerateOnReload: (v: boolean) => void
   extractColor: () => Promise<boolean>
+  /** Persist the "re-extract the theme color when the wallpaper changes" switch. */
+  setExtractColorOnSwap: (v: boolean) => void
   /** Save the current appearance as a named profile. */
   saveProfile: (name: string) => boolean
   /** Apply a saved profile by id. */
   applyProfile: (id: string) => boolean
+  /** Overwrite a saved profile's appearance with the CURRENT one, keeping its
+   *  name and id (the card's 「更新」 button). */
+  updateProfile: (id: string) => boolean
+  /** Whether the live appearance differs from what `id` has stored -- i.e. the
+   *  card should offer 「更新」 instead of 「应用」. Compared field by field on
+   *  the appearance bundle only (not on name/createdAt, which the button never
+   *  writes). */
+  profileIsDirty: (id: string) => boolean
   /** Delete a saved profile by id. */
   deleteProfile: (id: string) => boolean
   /** Rename a saved profile by id. */
@@ -376,10 +429,21 @@ export interface ThemeSectionProps {
   setRotation: (patch: Partial<RotationConfig>) => void
   /** Add image files to the rotation pool. */
   addRotationItems: (files: File[]) => Promise<boolean>
+  /** Re-install a recently used wallpaper by index (see `wallpaperHistory`).
+   *  Resolves false when the entry's source is gone (a deleted video original). */
+  setFromHistory: (index: number) => Promise<boolean>
+  /** Indices of recent entries whose source no longer resolves, so the strip
+   *  can grey them out instead of offering a click that fails. */
+  historyMissing: () => Promise<number[]>
   /** Remove a rotation item by index. */
   removeRotationItem: (index: number) => Promise<boolean>
   /** Immediately advance the rotation to the next item. */
   rotateNow: () => Promise<boolean>
+  /** Install a specific pool item (clicking its thumbnail), rather than
+   *  advancing the rotation cursor to the next one. */
+  activateRotationItem: (index: number) => Promise<boolean>
+  /** Drop one entry from the recent strip (its archived copy goes with it). */
+  removeWallpaperHistory: (index: number) => Promise<boolean>
   /** Download a background video from a network URL and activate it. */
   setVideoFromUrl: (url: string) => Promise<boolean>
   /** Download the current theme (config + wallpaper data URL) as JSON. */
@@ -393,7 +457,7 @@ export interface ThemeSectionProps {
 export interface BoundActions {
   syncBg: (url: string | null, rev: number, backgroundType?: BackgroundType, generatedBg?: GeneratedBgParams | null, bgRev?: number, regenerateOnReload?: boolean) => void
   syncColor: (hsv: [number, number, number], rev: number) => void
-  syncMeta: (profiles: ProfileEntry[], rotation: RotationConfig, schedule: ScheduleConfig, schemeOverride: SchemeOverride, activeProfile: string | null, rev: number) => void
+  syncMeta: (profiles: ProfileEntry[], rotation: RotationConfig, schedule: ScheduleConfig, schemeOverride: SchemeOverride, activeProfile: string | null, rev: number, history?: HistoryEntry[]) => void
 }
 
 export interface RpcResultLike { ok: boolean; value?: any; error?: any }

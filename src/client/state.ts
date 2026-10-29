@@ -1,4 +1,4 @@
-import type { BgState, ThemeConfig, PartOpacities, PartBlurs, PartStrokes, StrokeConfig, BgMode, ProfileEntry, RotationConfig, RotationItem, ScheduleConfig, SchemeOverride, ProfileAppearance, CaptionInkMode } from './types'
+import type { BgState, ThemeConfig, PartOpacities, PartBlurs, PartStrokes, StrokeConfig, BgMode, ProfileEntry, RotationConfig, RotationItem, ScheduleConfig, SchemeOverride, ProfileAppearance, CaptionInkMode, HistoryEntry } from './types'
 
 export const DEFAULT_CONFIG: ThemeConfig = {
   color: null,
@@ -38,7 +38,7 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   bgState: { zoom: 1, x: 0, y: 0, iw: 0, ih: 0 },
   videoBgState: { zoom: 1, x: 0, y: 0, iw: 0, ih: 0 },
   backgroundType: 'image',
-  bgMode: 'fit',
+  bgMode: 'fill',
   videoMime: null,
   fontMime: null,
   fontEnabled: true,
@@ -53,6 +53,8 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   headerBarOpacity: 0.5,
   captionInk: 'auto',
   protectThirdParty: true,
+  extractColorOnSwap: true,
+  wallpaperHistory: [],
   profiles: [],
   rotation: { enabled: false, mode: 'shuffle', interval: 'daily', current: 0, items: [], lastRotate: null },
   schedule: { enabled: false, mode: 'time', dayProfile: null, nightProfile: null, dayStart: '07:00', nightStart: '19:00' },
@@ -209,11 +211,20 @@ export function rCaptionInk(): CaptionInkMode { return adoptCaptionInk(cfg.capti
 export function rProtectThirdParty(): boolean {
   return typeof cfg.protectThirdParty === 'boolean' ? cfg.protectThirdParty : DEFAULT_CONFIG.protectThirdParty
 }
+/** Whether a wallpaper swap re-extracts the theme color — see `ThemeConfig`. */
+export function rExtractColorOnSwap(): boolean {
+  return typeof cfg.extractColorOnSwap === 'boolean' ? cfg.extractColorOnSwap : DEFAULT_CONFIG.extractColorOnSwap
+}
 export function rBgState(): BgState { return cfg.bgState }
 export function rVideoBgState(): BgState { return cfg.videoBgState }
 
 // ── Profiles / rotation / schedule / scheme ──────────────────────────────────
 export function rProfiles(): ProfileEntry[] { return Array.isArray(cfg.profiles) ? cfg.profiles : [] }
+/** Recently used wallpapers, newest first. The host half owns the list (it
+ *  records every swap and caps it at 6); this is read-only here. */
+export function rWallpaperHistory(): HistoryEntry[] {
+  return Array.isArray(cfg.wallpaperHistory) ? cfg.wallpaperHistory : []
+}
 export function rRotation(): RotationConfig {
   const r = cfg.rotation
   return r && typeof r === 'object'
@@ -224,7 +235,7 @@ export function rSchedule(): ScheduleConfig {
   return cfg.schedule && typeof cfg.schedule === 'object' ? { ...DEFAULT_CONFIG.schedule, ...cfg.schedule } : { ...DEFAULT_CONFIG.schedule }
 }
 export function rSchemeOverride(): SchemeOverride {
-  return cfg.schemeOverride === 'light' || cfg.schemeOverride === 'dark' ? cfg.schemeOverride : 'auto'
+  return cfg.schemeOverride === 'light' || cfg.schemeOverride === 'dark' || cfg.schemeOverride === 'system' ? cfg.schemeOverride : 'auto'
 }
 export function rActiveProfile(): string | null { return cfg.activeProfile }
 
@@ -235,9 +246,23 @@ export function rActiveProfile(): string | null { return cfg.activeProfile }
  *  last fallback. */
 export function rScheme(): 'light' | 'dark' {
   const o = rSchemeOverride()
+  // 'system' asks the OS, ignoring the wallpaper. Optional-chained end to end:
+  // this runs on every apply (boot, wallpaper swap, schedule tick), and a throw
+  // here would abort the whole restore chain.
+  if (o === 'system') return systemPrefersDark() ? 'dark' : 'light'
   if (o !== 'auto') return o
   if (rHasColor()) return rColorScheme()
   return rBgDark() ? 'dark' : 'light'
+}
+
+/** Whether the OS/browser is in dark mode. `matchMedia?.(…)` alone is not
+ *  enough: the `.matches` read throws when the query object is missing. */
+export function systemPrefersDark(): boolean {
+  try {
+    return window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ?? false
+  } catch {
+    return false
+  }
 }
 
 /** Direction the color palette itself is built in: a forced override wins; in
@@ -247,6 +272,9 @@ export function rScheme(): 'light' | 'dark' {
  *  text and surfaces converge. */
 export function rColorScheme(): 'light' | 'dark' {
   const o = rSchemeOverride()
+  // Same narrowing as rScheme: 'system' is resolved here, not passed through —
+  // the palette is built in 'light' | 'dark' only.
+  if (o === 'system') return systemPrefersDark() ? 'dark' : 'light'
   if (o !== 'auto') return o
   return rHasColor() && rColor()[2] < 0.55 ? 'dark' : 'light'
 }
@@ -325,16 +353,35 @@ function adoptProfiles(raw: unknown): ProfileEntry[] {
   return out
 }
 
+const ROTATION_FILE_RE = /^[\w-]+\.(jpg|jpeg|png|gif|webp)$/i
+
+/** Sanitize the pool on the way in. Mirrors the host's `normalizeRotation`
+ *  (src/index.ts) key for key -- if these two disagree, one side silently drops
+ *  what the other saved.
+ *
+ *  The pool holds two pointer kinds: images are a copied `file`, videos are an
+ *  absolute `srcPath` with no file at all (a 100 MB+ clip is never duplicated).
+ *  Filtering on `file` alone is how every video vanished on restart: the host
+ *  had persisted them correctly, this function then dropped them while
+ *  adopting, and the client's next debounced save wrote the lossy list back to
+ *  disk — so the loss survived the reload and looked like a save bug. */
 function adoptRotation(raw: unknown): RotationConfig {
   const r = (raw ?? {}) as Partial<RotationConfig>
   const items: RotationItem[] = Array.isArray(r.items)
     ? r.items
-      .filter((it): it is RotationItem => {
+      .map((it): RotationItem | null => {
         const i = (it ?? {}) as Partial<RotationItem>
-        return typeof i?.file === 'string' && /^[\w-]+\.(jpg|jpeg|png|gif|webp)$/i.test(i.file)
+        const thumb = typeof i.thumb === 'string' && i.thumb.startsWith('data:image/') && i.thumb.length <= 65536 ? i.thumb : ''
+        // Video pointer first, exactly like the host: an entry with a broken
+        // `srcPath` but a valid `file` must fall through, not be dropped.
+        if (typeof i.srcPath === 'string' && i.srcPath.startsWith('/')) {
+          const mime = typeof i.mime === 'string' && i.mime.startsWith('video/') ? i.mime : undefined
+          return { srcPath: i.srcPath, mime, thumb }
+        }
+        return typeof i.file === 'string' && ROTATION_FILE_RE.test(i.file) ? { file: i.file, thumb } : null
       })
+      .filter((it): it is RotationItem => it !== null)
       .slice(0, 30)
-      .map(it => ({ file: it.file, thumb: typeof it.thumb === 'string' && it.thumb.startsWith('data:image/') && it.thumb.length <= 65536 ? it.thumb : '' }))
     : []
   return {
     enabled: r.enabled === true,
@@ -386,7 +433,7 @@ export function adoptConfig(raw: unknown): void {
   const bgType = ['video', 'mesh', 'shader', 'pattern'].includes(c.backgroundType as string)
     ? (c.backgroundType as ThemeConfig['backgroundType'])
     : DEFAULT_CONFIG.backgroundType
-  const bgMode = (['fit', 'fill', 'stretch', 'tile', 'center'] as BgMode[]).includes(c.bgMode as BgMode) ? (c.bgMode as BgMode) : DEFAULT_CONFIG.bgMode
+  const bgMode = (['fill', 'fit', 'stretch', 'center', 'tile'] as BgMode[]).includes(c.bgMode as BgMode) ? (c.bgMode as BgMode) : DEFAULT_CONFIG.bgMode
   const gen = c.generatedBg && typeof c.generatedBg === 'object'
     ? (c.generatedBg as { type?: string })
     : null
@@ -422,6 +469,8 @@ export function adoptConfig(raw: unknown): void {
     headerBarOpacity: clamp01(c.headerBarOpacity, DEFAULT_CONFIG.headerBarOpacity),
     captionInk: adoptCaptionInk(c.captionInk),
     protectThirdParty: typeof c.protectThirdParty === 'boolean' ? c.protectThirdParty : DEFAULT_CONFIG.protectThirdParty,
+    extractColorOnSwap: typeof c.extractColorOnSwap === 'boolean' ? c.extractColorOnSwap : DEFAULT_CONFIG.extractColorOnSwap,
+    wallpaperHistory: Array.isArray(c.wallpaperHistory) ? c.wallpaperHistory : DEFAULT_CONFIG.wallpaperHistory,
     profiles: adoptProfiles(c.profiles),
     rotation: adoptRotation(c.rotation),
     schedule: adoptSchedule(c.schedule),

@@ -3,24 +3,26 @@ import type { CSSProperties } from 'react'
 import type { ThemeSectionProps, ThemeStoreState, ProfileEntry, ScheduleConfig } from '../../types'
 import { BUILTIN_PRESETS } from '../../utils/presets'
 import { hslToRgb } from '../../utils/color'
-import { DownloadIcon, UploadIcon, CheckIcon, PlusIcon, SunIcon, MoonIcon, ClockIcon, EditIcon } from '../icons'
+import { DownloadIcon, UploadIcon, CheckIcon, PlusIcon, SunIcon, MoonIcon, ClockIcon, EditIcon, TrashIcon } from '../icons'
 
 const hexOf = (color: [number, number, number] | null): string =>
   color === null
     ? ''
     : '#' + hslToRgb(color[0], color[1], color[2]).map(v => Math.round(v).toString(16).padStart(2, '0')).join('')
 
+// Same rule as the preset cards: a saved profile with no theme color gets a
+// transparent checker dot, not a check mark (a check mark there read as
+// "selected", which is not what the dot means).
 function ProfileDot({ entry }: { entry: ProfileEntry }) {
   const hex = hexOf(entry.config.color)
   return (
-    <span className="dab-profile-dot" style={hex ? { background: hex } : undefined} title={hex ? hex.toUpperCase() : undefined}>
-      {hex ? null : <CheckIcon size={11} />}
-    </span>
+    <span className={`dab-profile-dot${hex ? '' : ' is-clear'}`} style={hex ? { background: hex } : undefined}
+      title={hex ? hex.toUpperCase() : undefined} />
   )
 }
 
 export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg: string, ok?: boolean) => void }) {
-  const { t, exportTheme, importTheme, saveProfile, applyProfile, deleteProfile, renameProfile, duplicateProfile, applyPreset, setSchedule, useStore } = p
+  const { t, exportTheme, importTheme, saveProfile, applyProfile, updateProfile, profileIsDirty, deleteProfile, renameProfile, duplicateProfile, applyPreset, setSchedule, useStore } = p
   // Field-level subscriptions: profile list, active id and schedule are the only
   // store fields this page renders — full-state subscription would re-render
   // the whole profile list on every unrelated store write (color, wallpaper…).
@@ -59,6 +61,13 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
     if (applyProfile(entry.id)) notify(t('profileApplied'), true)
   }
 
+  // 「更新」 writes the live appearance back into the profile that is already
+  // applied, so the list entry follows the sliders instead of staying frozen at
+  // whatever was saved first.
+  const onUpdate = (entry: ProfileEntry): void => {
+    if (updateProfile(entry.id)) notify(t('profileUpdated'), true)
+  }
+
   const onDelete = (entry: ProfileEntry): void => {
     if (confirmId !== entry.id) { setConfirmId(entry.id); return }
     setConfirmId(null)
@@ -86,23 +95,21 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
 
   return (
     <>
-      <header className="dab-head dab-rise" style={{ '--d': 0 } as CSSProperties}>
-        <div className="dab-overline">Profile</div>
-        <h2 className="dab-h1">{t('pageProfile')}</h2>
-        <p className="dab-desc">{t('descProfile')}</p>
-      </header>
 
       {/* Built-in presets */}
-      <section className="dab-card dab-rise" style={{ '--d': 1 } as CSSProperties}>
+      <section className="dab-card dab-rise" style={{ '--d': 0 } as CSSProperties}>
         <div className="dab-swatch-title">{t('presetGalleryTitle')}</div>
         <div className="dab-preset-grid">
           {BUILTIN_PRESETS.map((ps, i) => {
             const hex = hexOf(ps.appearance.color)
+            // A preset either shows its theme color or a transparent checker
+            // sample. The old fallback drew a CheckIcon for "no color", which
+            // read as "this preset is selected" — on the two presets that happen
+            // to ship color:null.
+            const dotClass = `dab-preset-dot${ps.dot === 'clear' ? ' is-clear' : ''}`
             return (
               <button key={ps.key} type="button" className="dab-preset" style={{ '--i': i } as CSSProperties} onClick={() => { applyPreset(ps.appearance); notify(t('presetApplied')) }}>
-                <span className="dab-preset-dot" style={hex ? { background: hex } : undefined}>
-                  {hex ? null : <CheckIcon size={12} />}
-                </span>
+                <span className={dotClass} style={hex ? { background: hex } : undefined} />
                 <span className="dab-preset-name">{t(`presetName_${ps.key}`)}</span>
                 <span className="dab-preset-desc">{t(`presetDesc_${ps.key}`)}</span>
               </button>
@@ -153,7 +160,15 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
                       <span className="dab-profile-name">{entry.name}</span>
                       <span className="dab-profile-sub">{new Date(entry.createdAt).toLocaleDateString()}</span>
                     </div>
-                    <button type="button" className="dab-btn" onClick={() => onApply(entry)}>{t('profileApply')}</button>
+                    {/* Apply when the live look matches what is stored; Update
+                        once the user has moved a slider since applying. Only the
+                        ACTIVE profile can be out of date -- every other row still
+                        offers 「应用」, which is what the button means there. */}
+                    {activeProfile === entry.id && profileIsDirty(entry.id) ? (
+                      <button type="button" className="dab-btn dab-btn-primary" onClick={() => onUpdate(entry)}>{t('profileUpdate')}</button>
+                    ) : (
+                      <button type="button" className="dab-btn" onClick={() => onApply(entry)}>{t('profileApply')}</button>
+                    )}
                     <button type="button" className="dab-btn" title={t('profileRename')}
                       onClick={() => { setEditId(entry.id); setEditVal(entry.name) }}>
                       <EditIcon size={13} />
@@ -161,12 +176,22 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
                     <button type="button" className="dab-btn" title={t('profileDuplicate')} onClick={() => onDuplicate(entry)}>
                       <PlusIcon size={13} />
                     </button>
+                    {/* An icon like its Edit / Duplicate neighbours instead of a
+                        wide text button: the row already carries four controls and
+                        the label was the widest of them. A trash can, not an X --
+                        X reads as "close/dismiss" next to a row that has no close
+                        affordance, and this same glyph already means delete on the
+                        background page's 「移除」. The two-step confirm is KEPT
+                        (first click arms, second deletes): it is the only thing
+                        standing between a mis-click and a lost profile, so the
+                        armed state swaps in a check plus the confirm label rather
+                        than merely recolouring the bin. */}
                     <button type="button" className={`dab-btn dab-btn-danger-solid${confirmId === entry.id ? ' dab-btn-confirm' : ''}`}
-                      title={t('profileDelete')} onClick={() => onDelete(entry)}>
+                      title={confirmId === entry.id ? t('profileDeleteConfirm') : t('profileDelete')} onClick={() => onDelete(entry)}>
                       {confirmId === entry.id ? (
                         <><CheckIcon size={13} />{t('profileDeleteConfirm')}</>
                       ) : (
-                        t('profileDelete')
+                        <TrashIcon size={13} />
                       )}
                     </button>
                   </>
@@ -254,11 +279,6 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
           }} />
         </section>
       </div>
-
-      <footer className="dab-footer dab-rise" style={{ '--d': 6 } as CSSProperties}>
-        <span className="dab-footer-mono">dsh-any-background</span>
-        <span>{t('footerTag')}</span>
-      </footer>
     </>
   )
 }

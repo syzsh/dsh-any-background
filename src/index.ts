@@ -13,8 +13,9 @@
  *                       bytes — never base64 through the RPC channel.
  */
 import { access, copyFile, mkdir, open, readdir, readFile, writeFile, rm, rename, stat } from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { createReadStream, createWriteStream } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
 import { Readable } from 'node:stream'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { resolveHostInfo, type HostInfo } from './host-compat/detect'
@@ -22,6 +23,13 @@ import { UNKNOWN_HOST_INFO } from './host-compat/channel'
 import { rotationDue, pickNextRotationIndex } from './shared/rotation'
 
 export const name = 'dsh-any-background'
+// Only the services the plugin cannot run without. `profileContext` is NOT
+// here: cordis starts a plugin only once EVERY injected service exists
+// ("pending (waiting for service: …)" — measured on a launcher profile that
+// registers none), so listing an optional service would park the whole plugin
+// forever on hosts that do not provide it. It is read inside a nested
+// `ctx.inject(['profileContext'], …)` instead (see `readInstallAnchor`), where
+// the callback simply never runs without the service.
 export const inject = ['connection', 'webServer']
 
 const DATA_DIR = '.dsh-any-background-data'
@@ -125,7 +133,7 @@ interface StrokeConfig {
 type PartStrokes = Record<keyof PartBlurs, StrokeConfig>
 type BackgroundType = 'image' | 'video' | 'mesh' | 'shader' | 'pattern'
 type BgMode = 'fit' | 'fill' | 'stretch' | 'tile' | 'center'
-type SchemeOverride = 'auto' | 'light' | 'dark'
+type SchemeOverride = 'auto' | 'light' | 'dark' | 'system'
 type GeneratedBgParams =
   | { type: 'mesh'; seed: number; scale: number; intensity: number }
   | { type: 'shader'; preset: 'aurora' | 'nebula' | 'noise'; speed: number; scale: number; seed: number }
@@ -149,7 +157,44 @@ interface ProfileAppearance {
   headerBarOpacity: number
 }
 interface ProfileEntry { id: string; name: string; createdAt: string; config: ProfileAppearance }
-interface RotationItem { file: string; thumb: string }
+/** One pool entry. Exactly one of the two pointers is set, mirroring the
+ *  "recently used" strip: images are COPIED into `rotation/` (`file`), videos
+ *  keep only the absolute original path (`srcPath`).
+ *
+ *  Videos must never be copied: the pool holds up to 30 items and a video is
+ *  100 MB+, so copying would turn one pool into gigabytes of duplicated media
+ *  for no benefit -- the original already lives on this machine. The trade-off
+ *  is the same one the history strip accepted: a video entry whose original was
+ *  moved or deleted is dead, and the UI greys it out instead of offering a
+ *  click that fails. */
+interface RotationItem { file?: string; srcPath?: string; mime?: string; thumb: string }
+/** One recently used wallpaper. Exactly one of `file` (a full copy under
+ *  `history/`, images) and `srcPath` (an absolute original path, videos) is
+ *  set: the two pointer kinds need different restore paths and different
+ *  liveness checks. `thumb` is a small inline JPEG data URL for the strip. */
+interface HistoryEntry {
+  kind: 'image' | 'video'
+  thumb: string
+  file?: string
+  srcPath?: string
+  mime?: string
+  /** Identity of the SOURCE the user picked, used to de-duplicate the strip.
+   *  Desktop shell only (`__DSH_HOST_PATHS__.pathFor`): the browser never
+   *  reveals a picked file's path, so on the web build this stays undefined and
+   *  every upload is treated as new. For images this is the ORIGINAL path the
+   *  file was uploaded from (the archived copy under `history/` has a random
+   *  name and cannot identify it); for videos it is the same path `srcPath`
+   *  already holds, so videos match on that and leave this unset. */
+  origin?: string
+  /** The framing committed in the editor at the moment this entry was used
+   *  (zoom/pan plus the source's intrinsic size). Restoring the tile restores
+   *  the crop too — without it, going back to a wallpaper silently threw away
+   *  the position the user had picked for it, which is what "记住编辑后的位置"
+   *  means. Absent on entries recorded before this field existed, and on
+   *  videos (whose framing lives in `videoBgState`; see `handleHistorySet`). */
+  bgState?: BgState
+  at: number
+}
 interface RotationConfig {
   enabled: boolean
   mode: 'shuffle' | 'order'
@@ -209,6 +254,25 @@ interface ThemeConfig {
    *  deliberately NOT in `ProfileAppearance`: applying a look must not silently change
    *  how a third-party plugin renders. */
   protectThirdParty: boolean
+  /** Whether swapping the wallpaper (manual pick / URL / video / an automatic
+   *  rotation step) re-extracts the theme color from the new picture. A behavior
+   *  switch like `fontEnabled` and `protectThirdParty`, so it is deliberately
+   *  NOT part of `ProfileAppearance` —restoring a look must not change whether
+   *  the color follows the background. Defaults to false: before v0.4.3 a swap
+   *  never replaced a color the user already had (except inside the rotation),
+   *  and enabling this by default would silently start overriding hand-picked
+   *  colors on upgrade. */
+  extractColorOnSwap: boolean
+  /** Recently used wallpapers: a small inline thumbnail plus a POINTER back to
+   *  the original, so the strip costs kilobytes instead of one full copy per
+   *  entry. Two pointer kinds, because the two media differ in size:
+   *  · images keep a full `file` copy under `history/` (a few hundred KB, and
+   *    it survives the original being moved or deleted);
+   *  · videos keep only `srcPath`, the absolute path the desktop shell handed
+   *    over — a 100 MB+ video is never duplicated. `srcPath` is desktop-only
+   *    (a browser never exposes a file path), so no video entry is recorded on
+   *    the web build. Newest first; capped at HISTORY_MAX. */
+  wallpaperHistory: HistoryEntry[]
   /** Saved appearance profiles (name + appearance snapshot). */
   profiles: ProfileEntry[]
   /** Wallpaper rotation pool + cadence. */
@@ -252,7 +316,7 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   bgState: { zoom: 1, x: 0, y: 0, iw: 0, ih: 0 },
   videoBgState: { zoom: 1, x: 0, y: 0, iw: 0, ih: 0 },
   backgroundType: 'image',
-  bgMode: 'fit',
+  bgMode: 'fill',
   videoMime: null,
   fontMime: null,
   fontEnabled: true,
@@ -266,6 +330,8 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   headerBarOpacity: 0.5,
   captionInk: 'auto',
   protectThirdParty: true,
+  extractColorOnSwap: true,
+  wallpaperHistory: [],
   profiles: [],
   rotation: { enabled: false, mode: 'shuffle', interval: 'daily', current: 0, items: [], lastRotate: null },
   schedule: { enabled: false, mode: 'time', dayProfile: null, nightProfile: null, dayStart: '07:00', nightStart: '19:00' },
@@ -425,7 +491,7 @@ function normalizeConfig(raw: unknown): ThemeConfig {
   const bgType: BackgroundType = ['image', 'video', 'mesh', 'shader', 'pattern'].includes(r.backgroundType as string)
     ? (r.backgroundType as BackgroundType)
     : DEFAULT_CONFIG.backgroundType
-  const bgMode: BgMode = ['fit', 'fill', 'stretch', 'tile', 'center'].includes(r.bgMode as string)
+  const bgMode: BgMode = ['fill', 'fit', 'stretch', 'center', 'tile'].includes(r.bgMode as string)
     ? (r.bgMode as BgMode)
     : DEFAULT_CONFIG.bgMode
   const gen = r.generatedBg && typeof r.generatedBg === 'object'
@@ -473,10 +539,12 @@ function normalizeConfig(raw: unknown): ThemeConfig {
     headerBarOpacity: clamp(r.headerBarOpacity, 0, 1, DEFAULT_CONFIG.headerBarOpacity),
     captionInk: r.captionInk === 'theme' || r.captionInk === 'white' || r.captionInk === 'black' ? r.captionInk : 'auto',
     protectThirdParty: typeof r.protectThirdParty === 'boolean' ? r.protectThirdParty : DEFAULT_CONFIG.protectThirdParty,
+    extractColorOnSwap: typeof r.extractColorOnSwap === 'boolean' ? r.extractColorOnSwap : DEFAULT_CONFIG.extractColorOnSwap,
+    wallpaperHistory: normalizeHistory(r.wallpaperHistory),
     profiles: normalizeProfiles(r.profiles),
     rotation: normalizeRotation(r.rotation),
     schedule: normalizeSchedule(r.schedule),
-    schemeOverride: r.schemeOverride === 'light' || r.schemeOverride === 'dark' ? r.schemeOverride : 'auto',
+    schemeOverride: r.schemeOverride === 'light' || r.schemeOverride === 'dark' || r.schemeOverride === 'system' ? r.schemeOverride : 'auto',
     activeProfile: typeof r.activeProfile === 'string' ? r.activeProfile : null,
   }
 }
@@ -515,6 +583,8 @@ function normalizeGeneratedBg(p: GeneratedBgParams): GeneratedBgParams | null {
 const MAX_PROFILES = 20
 const MAX_ROTATION_ITEMS = 30
 const MAX_THUMB_BYTES = 64 * 1024
+/** How many recently used wallpapers the strip keeps. */
+const MAX_HISTORY_ITEMS = 10
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
 /** Coerce an unknown value into a ProfileAppearance (appearance subset only). */
@@ -582,12 +652,19 @@ function normalizeRotation(raw: unknown): RotationConfig {
   if (Array.isArray(r.items)) {
     for (const item of r.items.slice(0, MAX_ROTATION_ITEMS)) {
       const it = (item ?? {}) as Partial<RotationItem>
+      const thumb = typeof it.thumb === 'string' && it.thumb.startsWith('data:image/') && it.thumb.length <= MAX_THUMB_BYTES ? it.thumb : ''
+      // A video pointer wins only when it is an absolute path; otherwise fall
+      // through to the image pointer, so an entry with a broken `srcPath` but a
+      // valid `file` stays usable rather than being dropped.
+      const srcPath = typeof it.srcPath === 'string' && isAbsolute(it.srcPath) ? it.srcPath : null
+      if (srcPath !== null) {
+        const mime = typeof it.mime === 'string' && it.mime.startsWith('video/') ? it.mime : undefined
+        items.push({ srcPath, mime, thumb })
+        continue
+      }
       const file = safeRotationFile(it.file)
       if (file === null) continue
-      items.push({
-        file,
-        thumb: typeof it.thumb === 'string' && it.thumb.startsWith('data:image/') && it.thumb.length <= MAX_THUMB_BYTES ? it.thumb : '',
-      })
+      items.push({ file, thumb })
     }
   }
   return {
@@ -737,7 +814,14 @@ async function writeConfig(config: ThemeConfig): Promise<boolean> {
   // filesystems hand back for back-to-back writes), that stale entry keeps
   // hitting until the next successful write.
   dropConfigCache()
-  const tmp = `${configPath()}.tmp`
+  // Unique temp name per write. A single `${CONFIG_FILE}.tmp` was safe only
+  // while every writer was awaited by its caller; the recent-wallpaper strip
+  // makes writes genuinely concurrent (a wallpaper upload records its history
+  // after the response is already sent, so the user can trigger the next action
+  // meanwhile). Two writers then share one temp file and the second rename
+  // fails with ENOENT after the first consumed it. Same fix the rotation pool
+  // uses for same-millisecond file names (§2-U, race collision).
+  const tmp = `${configPath()}.${randomUUID().slice(0, 8)}.tmp`
   try {
     const normalized = normalizeConfig(config)
     warnUnknownConfigKeys(config, normalized)
@@ -765,7 +849,7 @@ async function wallpaperServeUrl(): Promise<string | null> {
 }
 
 /** Persist a wallpaper (null removes it); false keeps the previous file. */
-async function writeWallpaper(dataUrl: string | null): Promise<boolean> {
+async function writeWallpaper(dataUrl: string | null, thumb = ''): Promise<boolean | HistoryEntry[]> {
   await ensureDir()
   try {
     if (dataUrl === null) {
@@ -774,8 +858,12 @@ async function writeWallpaper(dataUrl: string | null): Promise<boolean> {
     }
     const m = /^data:image\/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
     if (!m) return false
-    await writeFile(wallpaperPath(), Buffer.from(m[1]!, 'base64'))
-    return true
+    const buf = Buffer.from(m[1]!, 'base64')
+    await writeFile(wallpaperPath(), buf)
+    // Recent-strip entry: a full copy (a few hundred KB) beside the slot, so the
+    // strip survives the original being moved or deleted. Awaited so a fast
+    // second swap cannot interleave two read-modify-write cycles on the list.
+    return await recordImageHistory(buf, thumb)
   } catch (e) {
     console.error(`dsh-any-background: failed to write "${WALLPAPER_FILE}"`, e)
     return false
@@ -808,9 +896,12 @@ function isImageBytes(buf: Buffer): boolean {
  *  rotation keep working through the single active slot. The response carries
  *  the serve URL, never the bytes. null removes the wallpaper.
  *  Returns { ok, wallpaperUrl?, error? }. */
-async function writeWallpaperFromUrl(url: string | null): Promise<{ ok: boolean; wallpaperUrl?: string | null; error?: string }> {
+async function writeWallpaperFromUrl(url: string | null, thumb = ''): Promise<{ ok: boolean; wallpaperUrl?: string | null; history?: HistoryEntry[]; error?: string }> {
   if (url === null) {
-    const ok = await writeWallpaper(null)
+    // Removing the background records nothing, so this branch ignores the
+    // recorder's list (writeWallpaper returns entries only for a real write).
+    const res = await writeWallpaper(null)
+    const ok = res !== false
     return { ok, wallpaperUrl: null, error: ok ? undefined : 'remove failed' }
   }
   let u: URL
@@ -849,7 +940,13 @@ async function writeWallpaperFromUrl(url: string | null): Promise<{ ok: boolean;
     console.error('dsh-any-background: failed to write the downloaded wallpaper', e)
     return { ok: false, error: 'write failed' }
   }
-  return { ok: true, wallpaperUrl: WALLPAPER_ROUTE }
+  // Recent-strip entry: the downloaded bytes are in hand, so archive them
+  // directly. Awaited — the URL path has no response-timing constraint here.
+  // The thumbnail comes from the caller (the browser renders it from the same
+  // URL before asking); without it the tile would be a picture-less slot, which
+  // is what `''` here used to produce for every URL wallpaper.
+  const history = await recordImageHistory(buf, thumb, url)
+  return { ok: true, wallpaperUrl: WALLPAPER_ROUTE, history }
 }
 
 // ── Wallpaper rotation pool ───────────────────────────────────────────────────
@@ -885,6 +982,82 @@ function sanitizeThumb(thumb: unknown): string {
   return typeof thumb === 'string' && thumb.startsWith('data:image/') && thumb.length <= MAX_THUMB_BYTES ? thumb : ''
 }
 
+/** Basename-only guard for a history copy: the entry is a file we wrote into
+ *  `history/`, so anything with a separator or a traversal segment is rejected
+ *  rather than joined onto the data dir. */
+function safeHistoryFile(name: unknown): string | null {
+  return typeof name === 'string' && /^[A-Za-z0-9._-]+$/.test(name) && !name.startsWith('.') ? name : null
+}
+
+/** Normalize the persisted history list: drop entries that lost their pointer,
+ *  keep the newest MAX_HISTORY_ITEMS, and reject thumbs over the cap. Order is
+ *  meaningful (newest first) and preserved as written. */
+/**
+ * What makes two strip entries "the same picture".
+ *
+ * The user picks a FILE, so the file's own path is the identity — re-picking an
+ * edited copy of the same path is deliberately treated as the same picture.
+ * Images are matched on the path they were uploaded FROM (`origin`), because the
+ * archived copy under `history/` is named randomly. Videos already store their
+ * original path, so `srcPath` is the identity and `origin` is never needed.
+ *
+ * Returns null when the entry carries no identity (recorded before this field
+ * existed, or uploaded on the web build where the path is not exposed) — those
+ * must never collapse into each other.
+ */
+function historyIdentity(e: HistoryEntry): string | null {
+  const path = e.kind === 'video' ? e.srcPath : e.origin
+  if (typeof path !== 'string' || path === '') return null
+  return `${e.kind}\u0000${path}`
+}
+
+function normalizeHistory(raw: unknown): HistoryEntry[] {
+  if (!Array.isArray(raw)) return []
+  const out: HistoryEntry[] = []
+  for (const it of raw) {
+    if (typeof it !== 'object' || it === null) continue
+    const e = it as { kind?: unknown; thumb?: unknown; file?: unknown; srcPath?: unknown; mime?: unknown; origin?: unknown; bgState?: unknown; at?: unknown }
+    const thumb = sanitizeThumb(e.thumb)
+    const at = typeof e.at === 'number' && isFinite(e.at) ? e.at : 0
+    // Optional in both branches: entries recorded before this field existed
+    // simply never match anything.
+    const origin = typeof e.origin === 'string' && isAbsolute(e.origin) ? e.origin : undefined
+    // A framing is only meaningful when it carries a real intrinsic size;
+    // `normalizeBgState` already clamps the rest and defaults `iw` to 0.
+    const rawBg = e.bgState
+    const bgState = typeof rawBg === 'object' && rawBg !== null
+      ? normalizeBgState(rawBg as Partial<BgState>)
+      : undefined
+    if (e.kind === 'image') {
+      const file = safeHistoryFile(e.file)
+      if (file === null) continue
+      out.push({ kind: 'image', thumb, file, origin, bgState, at })
+    } else if (e.kind === 'video') {
+      // An absolute path only: a relative one would resolve against the data
+      // dir and silently point at nothing.
+      const srcPath = typeof e.srcPath === 'string' && isAbsolute(e.srcPath) ? e.srcPath : null
+      if (srcPath === null) continue
+      const mime = typeof e.mime === 'string' && e.mime.startsWith('video/') ? e.mime : null
+      out.push({ kind: 'video', thumb, srcPath, mime: mime ?? undefined, origin, bgState, at })
+    }
+  }
+  // De-duplicate on the source identity, newest first. Same picture picked twice
+  // is one entry that moves to the front, not two tiles. Entries without an
+  // origin (pre-upgrade, or the web build where no path is available) are keyed
+  // by their own storage pointer so they are never collapsed together.
+  const seen = new Set<string>()
+  const deduped: HistoryEntry[] = []
+  for (const e of out) {
+    const key = historyIdentity(e)
+    if (key !== null) {
+      if (seen.has(key)) continue
+      seen.add(key)
+    }
+    deduped.push(e)
+  }
+  return deduped.slice(0, MAX_HISTORY_ITEMS)
+}
+
 async function handleRotationAdd(payload: unknown): Promise<{ ok: boolean; index?: number; items?: RotationItem[]; error?: string }> {
   const buf = decodeImageDataUrl((payload as { dataUrl?: unknown } | null)?.dataUrl)
   if (buf === null) return { ok: false, error: 'invalid image' }
@@ -909,6 +1082,37 @@ async function handleRotationAdd(payload: unknown): Promise<{ ok: boolean; index
   return { ok: true, index: fresh.rotation.items.length - 1, items: fresh.rotation.items }
 }
 
+/** Add a VIDEO to the rotation pool BY POINTER, never by copy.
+ *
+ *  Mirrors `handleRotationAdd` (images) and `recordVideoHistory`: the original
+ *  stays where the user keeps it, the item stores its absolute path. The
+ *  desktop shell hands the path over via `__DSH_HOST_PATHS__.pathFor`; the
+ *  browser build has no such bridge and must not call this at all.
+ *
+ *  The path is validated here rather than trusted from the client: it must be
+ *  absolute and must currently exist, so a pool never gains an entry that is
+ *  dead on arrival. */
+async function handleRotationAddVideo(payload: unknown): Promise<{ ok: boolean; index?: number; items?: RotationItem[]; error?: string }> {
+  const p = payload as { srcPath?: unknown; thumb?: unknown; mime?: unknown } | null
+  const srcPath = typeof p?.srcPath === 'string' && isAbsolute(p.srcPath) ? p.srcPath : null
+  if (srcPath === null) return { ok: false, error: 'invalid path' }
+  if (!(await historySourceAlive(srcPath))) return { ok: false, error: 'source missing' }
+  const thumb = sanitizeThumb(p?.thumb)
+  const rawMime = typeof p?.mime === 'string' && p.mime.startsWith('video/') ? p.mime : null
+  const mime = rawMime ?? videoMimeFromName(srcPath) ?? 'video/mp4'
+  const cfg = await readConfig()
+  if (cfg.rotation.items.length >= MAX_ROTATION_ITEMS) return { ok: false, error: 'too many items' }
+  // Same video twice would show two identical tiles that switch to the same
+  // file: de-duplicate on the pointer, exactly like the history strip does.
+  if (cfg.rotation.items.some(it => it.srcPath === srcPath)) {
+    return { ok: false, error: 'already added' }
+  }
+  const fresh = await readConfig()
+  fresh.rotation.items.push({ srcPath, mime, thumb })
+  if (!(await writeConfig(fresh))) return { ok: false, error: 'config write failed' }
+  return { ok: true, index: fresh.rotation.items.length - 1, items: fresh.rotation.items }
+}
+
 async function handleRotationRemove(payload: unknown): Promise<{ ok: boolean; items?: RotationItem[]; error?: string }> {
   const idx = (payload as { index?: unknown } | null)?.index
   if (typeof idx !== 'number' || !isFinite(idx)) return { ok: false, error: 'invalid index' }
@@ -917,31 +1121,490 @@ async function handleRotationRemove(payload: unknown): Promise<{ ok: boolean; it
   if (i < 0 || i >= cfg.rotation.items.length) return { ok: false, error: 'not found' }
   const [removed] = cfg.rotation.items.splice(i, 1)
   cfg.rotation.current = Math.max(0, Math.min(cfg.rotation.current >= i ? cfg.rotation.current - 1 : cfg.rotation.current, Math.max(0, cfg.rotation.items.length - 1)))
-  if (removed !== undefined) {
+  // Only a COPIED image owns a file here. A video entry points at the user's own
+  // original, which must never be deleted just because they dropped it from a
+  // pool -- that would destroy a file the plugin never owned.
+  if (removed?.file !== undefined) {
     try { await rm(dshHomePath(DATA_DIR, ROTATION_DIR, removed.file), { force: true }) } catch { /* already gone */ }
   }
   if (!(await writeConfig(cfg))) return { ok: false, error: 'config write failed' }
   return { ok: true, items: cfg.rotation.items }
 }
 
+/** Record the wallpaper that is IN the slot right now. Used by the paths that
+ *  hand the bytes to `rename`/`copyFile` rather than holding a Buffer (the raw
+ *  upload, the URL download): read the promoted file back and archive a copy.
+ *  A file already at the cap is still only a few hundred KB, and reading it
+ *  here keeps the recording logic in one place. */
+async function recordImageHistoryFromSlot(thumb: string, origin?: string): Promise<HistoryEntry[]> {
+  try {
+    const buf = await readFile(wallpaperPath())
+    return await recordImageHistory(buf, thumb, origin)
+  } catch (e) {
+    console.warn('dsh-any-background: failed to archive the wallpaper for the recent strip', e)
+    return []
+  }
+}
+
+/** History floor: the copies live beside the pool but are owned by the
+ *  "recently used" strip, so they get their own directory and their own sweep. */
+const HISTORY_DIR = 'history'
+const historyDir = (): string => dshHomePath(DATA_DIR, HISTORY_DIR)
+
+/**
+ * Serializes every read-modify-write of `wallpaperHistory`.
+ *
+ * Each recorder does "read config -> prepend entry -> write config". Several of
+ * them run detached (`void recordX(...)`, right after an upload response), so two
+ * can interleave: both read the same snapshot, both prepend only their own entry,
+ * and the second write silently drops the first one's. That is how a wallpaper
+ * swap could leave an orphan file in `history/` with no matching entry in the
+ * config — the file was written, then the entry was clobbered.
+ *
+ * A single promise chain is enough: the plugin's config writes are all in this
+ * one process, so an in-memory mutex covers every writer. It must never reject,
+ * or the chain would stay broken.
+ */
+let historyWriteChain: Promise<unknown> = Promise.resolve()
+function withHistoryLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = historyWriteChain.then(fn, fn)
+  historyWriteChain = run.catch(() => undefined)
+  return run
+}
+
+async function ensureHistoryDir(): Promise<void> {
+  try { await mkdir(historyDir(), { recursive: true }) } catch { /* read paths tolerate absence */ }
+}
+
+/** Record an IMAGE wallpaper in the recent strip: write a full copy into
+ *  `history/` (a few hundred KB) so the entry survives the original being
+ *  moved or deleted, then push it to the front. The caller passes the bytes it
+ *  just stored, and a thumbnail it already rendered.
+ *
+ *  Read-modify-write on the FRESHEST config, exactly like `handleRotationAdd`:
+ *  a slider save landing inside this window must not be clobbered. */
+async function recordImageHistory(buf: Buffer, thumb: string, origin?: string): Promise<HistoryEntry[]> {
+  if (buf.length === 0) return []
+  return withHistoryLock(async (): Promise<HistoryEntry[]> => {
+  try {
+    await ensureHistoryDir()
+    const fresh = await readConfig()
+    // Re-picking the same FILE must not write a second archived copy: the bytes
+    // are identical, so the existing copy is reused and only the entry moves to
+    // the front. Matching goes through `historyIdentity`, the same rule
+    // `normalizeHistory` applies, so the two can never disagree.
+    const key = origin === undefined ? null : historyIdentity({ kind: 'image', thumb: '', file: 'probe', origin, at: 0 })
+    const prev = key === null
+      ? undefined
+      : fresh.wallpaperHistory.find(e => historyIdentity(e) === key)
+    // Only reuse when the copy is really still on disk; otherwise fall through
+    // to writing a fresh one rather than pointing the entry at a dead file.
+    const prevFile = prev?.file !== undefined && existsSync(dshHomePath(DATA_DIR, HISTORY_DIR, prev.file))
+      ? prev.file
+      : null
+    let file: string
+    if (prevFile !== null) {
+      file = prevFile
+    } else {
+      file = `h-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}.${imageExtFor(sniffImageMime(buf))}`
+      await writeFile(dshHomePath(DATA_DIR, HISTORY_DIR, file), buf)
+    }
+    // A merged entry keeps its old thumbnail when this upload brought none.
+    const thumbFinal = sanitizeThumb(thumb) || (prev?.thumb ?? '')
+    const entry: HistoryEntry = { kind: 'image', thumb: thumbFinal, file, origin, at: Date.now() }
+    const next = normalizeHistory([entry, ...fresh.wallpaperHistory])
+    // Sweep the copies that just fell off the capped list.
+    const keep = new Set(next.map(e => e.file).filter((f): f is string => typeof f === 'string'))
+    await sweepHistoryFiles(keep)
+    if (!(await writeConfig({ ...fresh, wallpaperHistory: next }))) {
+      // The config write failed, so nothing references the copy: drop it rather
+      // than leave an orphan the sweep would have to re-discover later.
+      try { await rm(dshHomePath(DATA_DIR, HISTORY_DIR, file), { force: true }) } catch { /* best effort */ }
+      return fresh.wallpaperHistory
+    }
+    // The caller answers its request with this, so it is the single source of
+    // truth for the strip — no client-side polling.
+    return next
+  } catch (e) {
+    // History is a convenience: a failure here must never fail the wallpaper
+    // write itself, which already succeeded.
+    try { return (await readConfig()).wallpaperHistory } catch { return [] }
+  }
+  })
+}
+
+/** A path arrives percent-encoded in a header. `decodeURIComponent` throws on a
+ *  malformed sequence, so fall back to the raw value: a bad path then fails the
+ *  "not absolute" check instead of turning into a 500. */
+function decodeHeaderPath(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+/** Record a VIDEO wallpaper by POINTER only. `srcPath` comes from the desktop
+ *  shell (`window.__DSH_HOST_PATHS__.pathFor`); a browser cannot produce one,
+ *  so the web build simply records nothing. No bytes are copied: a video is
+ *  routinely 100 MB+. */
+async function recordVideoHistory(srcPath: string, thumb: string, mime: string | null): Promise<HistoryEntry[]> {
+  if (!isAbsolute(srcPath)) return []
+  return withHistoryLock(async (): Promise<HistoryEntry[]> => {
+  try {
+    const fresh = await readConfig()
+    const entry: HistoryEntry = {
+      kind: 'video',
+      thumb: sanitizeThumb(thumb),
+      srcPath,
+      mime: mime !== null && mime.startsWith('video/') ? mime : undefined,
+      at: Date.now(),
+    }
+    // Re-recording the clip that is already newest would otherwise fill the
+    // strip with repeats of one file.
+    const prev = fresh.wallpaperHistory.filter(e => !(e.kind === 'video' && e.srcPath === srcPath))
+    const next = normalizeHistory([entry, ...prev])
+    const keep = new Set(next.map(e => e.file).filter((f): f is string => typeof f === 'string'))
+    await sweepHistoryFiles(keep)
+    return (await writeConfig({ ...fresh, wallpaperHistory: next })) ? next : fresh.wallpaperHistory
+  } catch (e) {
+    console.warn('dsh-any-background: failed to record video history', e)
+    try { return (await readConfig()).wallpaperHistory } catch { return [] }
+  }
+  })
+}
+
+/** Write a committed framing into the live config slot for its media type. */
+async function setFraming(kind: 'image' | 'video', st: BgState): Promise<boolean> {
+  return withHistoryLock(async () => {
+    try {
+      const fresh = await readConfig()
+      const next: ThemeConfig = kind === 'video'
+        ? { ...fresh, videoBgState: st }
+        : { ...fresh, bgState: st }
+      return await writeConfig(next)
+    } catch { return false }
+  })
+}
+
+/** Apply a stored framing to the config WITHOUT touching history. */
+async function adoptFraming(kind: 'image' | 'video', st: BgState): Promise<void> {
+  await setFraming(kind, normalizeBgState(st as unknown as Partial<BgState>))
+}
+
+/** Remember the crop on whichever history entry currently owns the foreground.
+ *
+ * Called after the editor commits. The entry is matched by the media the config
+ * says is live (image → the archived copy behind the slot; video → `srcPath`),
+ * so a commit always lands on the tile the user is actually looking at. Returns
+ * the list so the response can carry it, same contract as every other writer.
+ *
+ * A miss (no entry yet, e.g. the picture was set before this feature existed) is
+ * not an error: the framing is still saved in the config, it just has no tile
+ * to attach to.
+ */
+async function stampFraming(kind: 'image' | 'video', st: BgState): Promise<HistoryEntry[]> {
+  const clean = normalizeBgState(st as unknown as Partial<BgState>)
+  return withHistoryLock(async (): Promise<HistoryEntry[]> => {
+    try {
+      const fresh = await readConfig()
+      const list = fresh.wallpaperHistory
+      // Newest-first: the live media is the head in the overwhelmingly common
+      // case, and stamping the head is also the correct choice when the same
+      // file appears once (de-duplication guarantees that).
+      let idx = -1
+      if (kind === 'image') {
+        idx = list.findIndex(e => e.kind === 'image')
+      } else {
+        idx = list.findIndex(e => e.kind === 'video')
+      }
+      if (idx < 0) return list
+      const next = list.slice()
+      next[idx] = { ...next[idx]!, bgState: clean }
+      await writeConfig({ ...fresh, wallpaperHistory: next })
+      return next
+    } catch { return [] }
+  })
+}
+
+/** Drop `history/` copies no entry points at any more. Best effort: a file the
+ *  sweep cannot remove is only wasted space, never a correctness problem. */
+async function sweepHistoryFiles(keep: Set<string>): Promise<void> {
+  try {
+    for (const name of await readdir(historyDir())) {
+      if (keep.has(name)) continue
+      try { await rm(dshHomePath(DATA_DIR, HISTORY_DIR, name), { force: true }) } catch { /* best effort */ }
+    }
+  } catch { /* directory absent: nothing to sweep */ }
+}
+
+/** Is a video entry's original still there? The pointer is an absolute path
+ *  OUTSIDE the plugin's store, so the answer changes without the plugin doing
+ *  anything: a moved file, an unmounted volume, an evicted iCloud placeholder.
+ *  `access` follows symlinks, so this reports the truth for a link too. */
+async function historySourceAlive(srcPath: string): Promise<boolean> {
+  try {
+    const st = await stat(srcPath)
+    return st.isFile()
+  } catch {
+    return false
+  }
+}
+
+/** Activate a history entry: install that wallpaper again.
+ *
+ *  IMAGE — copy the stored copy over the active slot, like a rotation pick.
+ *  VIDEO — the entry only holds a path, so the original is copied in now (this
+ *    is the whole point of the pointer scheme) and the slot MIME follows the
+ *    bytes. A missing original reports `source missing` instead of failing
+ *    silently, so the strip can grey that entry out. */
+/**
+ * Drop one entry from the recent strip, and its archived copy with it.
+ *
+ * Deliberately does NOT touch the wallpaper slot: removing a tile from the
+ * "recently used" list is not the same as removing the background — the picture
+ * on screen may well be the one being forgotten, and it should stay.
+ */
+async function handleHistoryRemove(payload: unknown): Promise<{ ok: boolean; history?: HistoryEntry[]; error?: string }> {
+  const idx = (payload as { index?: unknown } | null)?.index
+  if (typeof idx !== 'number' || !isFinite(idx)) return { ok: false, error: 'invalid index' }
+  return withHistoryLock(async () => {
+    try {
+      const fresh = await readConfig()
+      const i = Math.floor(idx)
+      const entry = fresh.wallpaperHistory[i]
+      if (entry === undefined) return { ok: false, error: 'not found' }
+      const next = fresh.wallpaperHistory.filter((_, n) => n !== i)
+      if (!(await writeConfig({ ...fresh, wallpaperHistory: next }))) return { ok: false, error: 'write failed' }
+      // Only after the list no longer references it, so a failed write can never
+      // leave a tile pointing at a deleted copy.
+      if (entry.kind === 'image') {
+        const file = safeHistoryFile(entry.file)
+        if (file !== null) {
+          try { await rm(dshHomePath(DATA_DIR, HISTORY_DIR, file), { force: true }) } catch { /* already gone */ }
+        }
+      }
+      return { ok: true, history: next }
+    } catch (e) {
+      console.warn('dsh-any-background: failed to remove a history entry', e)
+      return { ok: false, error: 'write failed' }
+    }
+  })
+}
+
+/**
+ * Move a strip entry to the front: the list is ordered by last USE, so clicking
+ * a thumbnail has to re-stamp it, not just install the file. `at` is what the
+ * ordering derives from, so it is bumped alongside the position.
+ *
+ * Takes the index rather than an identity because the caller already resolved
+ * the entry it activated.
+ */
+async function touchHistory(index: number): Promise<HistoryEntry[]> {
+  return withHistoryLock(async (): Promise<HistoryEntry[]> => {
+    try {
+      const fresh = await readConfig()
+      const list = fresh.wallpaperHistory
+      const entry = list[index]
+      if (entry === undefined) return list
+      const next = [{ ...entry, at: Date.now() }, ...list.filter((_, i) => i !== index)]
+      // Returned so the response can carry the new order: the client rendered
+      // the OLD order and has no other way to learn that this click re-stamped
+      // the entry — which is why the list looked "updated on disk but frozen on
+      // screen" until something else forced a re-read.
+      return (await writeConfig({ ...fresh, wallpaperHistory: next })) ? next : list
+    } catch (e) {
+      // The wallpaper itself already switched; a failed reorder must not be
+      // reported as a failed activation.
+      console.warn('dsh-any-background: failed to reorder the recent strip', e)
+      try { return (await readConfig()).wallpaperHistory } catch { return [] }
+    }
+  })
+}
+
+async function handleHistorySet(payload: unknown): Promise<{ ok: boolean; wallpaperUrl?: string; videoUrl?: string; history?: HistoryEntry[]; bgState?: BgState; error?: string }> {
+  const idx = (payload as { index?: unknown } | null)?.index
+  if (typeof idx !== 'number' || !isFinite(idx)) return { ok: false, error: 'invalid index' }
+  const cfg = await readConfig()
+  const i = Math.floor(idx)
+  const entry = cfg.wallpaperHistory[i]
+  if (entry === undefined) return { ok: false, error: 'not found' }
+  try {
+    if (entry.kind === 'image') {
+      const file = safeHistoryFile(entry.file)
+      if (file === null) return { ok: false, error: 'not found' }
+      await copyFile(dshHomePath(DATA_DIR, HISTORY_DIR, file), wallpaperPath())
+      // A video owns the foreground, so clear its state flags the same way a
+      // rotation pick does; the client switches type and applies the URL.
+      await clearVideoSlot()
+      const history = await touchHistory(i)
+      // Restore the crop along with the picture. `touchHistory` deep-copies the
+      // entry, so read the framing from the returned list rather than the
+      // (possibly stale) one this call started with.
+      // ALWAYS adopt — including "no crop". Leaving the previous wallpaper's
+      // framing in place when the target has none would apply one picture's
+      // zoom/pan to another, and the next editor commit would then stamp that
+      // borrowed crop onto the wrong entry.
+      const restored = history.find(e => e.kind === 'image' && e.file === entry.file)?.bgState
+      const applied = restored ?? DEFAULT_CONFIG.bgState
+      await adoptFraming('image', applied)
+      // Returned so the CLIENT can put it in its own config: the host wrote the
+      // slot, but the client holds `cfg.bgState` in memory and its next save
+      // would otherwise write the pre-restore value straight back.
+      return { ok: true, wallpaperUrl: WALLPAPER_ROUTE, history, bgState: applied }
+    }
+    const srcPath = entry.srcPath
+    if (srcPath === undefined) return { ok: false, error: 'not found' }
+    if ((await installVideoFromPath(srcPath, entry.mime ?? null)) === null) {
+      return { ok: false, error: 'source missing' }
+    }
+    const history = await touchHistory(i)
+    const restored = history.find(e => e.kind === 'video' && e.srcPath === srcPath)?.bgState
+    const applied = restored ?? DEFAULT_CONFIG.bgState
+    await adoptFraming('video', applied)
+    return { ok: true, videoUrl: VIDEO_ROUTE, history, bgState: applied }
+  } catch (e) {
+    const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined
+    console.error('dsh-any-background: failed to activate a history wallpaper', e)
+    return { ok: false, error: code === 'ENOENT' ? 'source missing' : 'write failed' }
+  }
+}
+
+/** Install the video at `srcPath` as the ACTIVE slot and return its MIME.
+ *
+ *  Shared by "restore from history" and "activate a rotation pool item": both
+ *  switch the foreground to a video by pointer, and having two copies of this
+ *  sequence is exactly how the crop-restore path drifted apart from the upload
+ *  path before. Returns null when the source is gone (caller reports it).
+ *
+ *  Throws on a copy failure so each caller keeps its own error wording. */
+async function installVideoFromPath(srcPath: string, declaredMime: string | null): Promise<string | null> {
+  if (!(await historySourceAlive(srcPath))) return null
+  const mime = declaredMime ?? videoMimeFromName(srcPath) ?? 'video/mp4'
+  await ensureDir()
+  const target = videoPathFor(mime)
+  // One video owns the slot: retire every other variant, then copy the original
+  // in (kernel-side, no heap round-trip for a 100 MB+ file).
+  for (const name of VIDEO_CANDIDATES) {
+    const p = dshHomePath(DATA_DIR, name)
+    if (p !== target) await rm(p, { force: true })
+  }
+  await rm(target, { force: true }) // Windows copy refuses to overwrite an open/locked target
+  await copyFile(srcPath, target)
+  const fresh = await readConfig()
+  await writeConfig({ ...fresh, videoMime: mime })
+  return mime
+}
+
+/** Best-effort MIME for a video pointer, from its extension alone. Only used
+ *  when the entry did not record one. */
+function videoMimeFromName(p: string): string | null {
+  const m = /\.([A-Za-z0-9]+)$/.exec(p)
+  if (m === null) return null
+  switch (m[1]!.toLowerCase()) {
+    case 'mp4': return 'video/mp4'
+    case 'webm': return 'video/webm'
+    case 'ogv':
+    case 'ogg': return 'video/ogg'
+    case 'mov': return 'video/quicktime'
+    case 'mkv': return 'video/x-matroska'
+    default: return null
+  }
+}
+
+/** Liveness of every history entry, index-aligned with the stored list: image
+ *  entries live in `history/` (true unless the sweep or a manual delete removed
+ *  the copy), video entries live wherever the user keeps them. */
+async function historyLiveness(): Promise<{ alive: boolean[]; missing: number[] }> {
+  const cfg = await readConfig()
+  const alive: boolean[] = []
+  const missing: number[] = []
+  for (let i = 0; i < cfg.wallpaperHistory.length; i++) {
+    const e = cfg.wallpaperHistory[i]!
+    let ok: boolean
+    if (e.kind === 'image') {
+      const file = safeHistoryFile(e.file)
+      ok = file !== null && await exists(dshHomePath(DATA_DIR, HISTORY_DIR, file))
+    } else {
+      ok = e.srcPath !== undefined && await historySourceAlive(e.srcPath)
+    }
+    alive.push(ok)
+    if (!ok) missing.push(i)
+  }
+  return { alive, missing }
+}
+
+/** Retire the stored video so an image wallpaper owns the foreground again. */
+async function clearVideoSlot(): Promise<void> {
+  for (const name of VIDEO_CANDIDATES) await rm(dshHomePath(DATA_DIR, name), { force: true })
+}
+
+/** Identity of a pool item for the recent strip's de-duplication.
+ *
+ * A pool file lives inside the plugin's own store under a name the plugin
+ * generated, so that name IS the stable identity of those bytes — unlike an
+ * upload, where the identity is the path the user picked the file from. Returned
+ * as an absolute path so it satisfies `origin`'s validation and can never
+ * collide with a real user path (it is always under the data dir).
+ *
+ * Consequence, and it is the intended one: activating the same pool item twice
+ * moves one tile rather than adding a second. */
+function rotationOrigin(item: RotationItem): string | null {
+  if (item.srcPath !== undefined) return item.srcPath
+  return item.file !== undefined ? dshHomePath(DATA_DIR, ROTATION_DIR, item.file) : null
+}
+
 /** Activate a rotation item: copy its bytes over the active wallpaper slot and
  *  return the serve URL so the client applies it live (bytes never round-trip
  *  through the RPC response). */
-async function handleRotationSet(payload: unknown): Promise<{ ok: boolean; wallpaperUrl?: string; error?: string }> {
+/** Put a pool item into the foreground slot, whatever kind it is.
+ *
+ *  Images are copied into the wallpaper slot (kernel-side, so a multi-MB pool
+ *  image never passes through the heap); videos are copied from the user's
+ *  original into whichever `wallpaper.<ext>` name matches their MIME, retiring
+ *  the other variants first (see `installVideoFromPath`).
+ *
+ *  Both activation paths -- the manual click (`handleRotationSet`) and the
+ *  automatic advance (`advanceRotationIfDue`) -- differ only in what they do to
+ *  the cursor afterwards, so the switching itself lives here once.
+ *
+ *  Returns the kind that ended up in the foreground, or an error code. */
+async function applyPoolItem(item: RotationItem): Promise<{ kind: 'image' | 'video'; mime?: string } | { error: string }> {
+  if (item.srcPath !== undefined) {
+    try {
+      const mime = await installVideoFromPath(item.srcPath, item.mime ?? null)
+      if (mime === null) return { error: 'source missing' }
+      return { kind: 'video', mime }
+    } catch (e) {
+      const missing = typeof e === 'object' && e !== null && (e as { code?: string }).code === 'ENOENT'
+      return { error: missing ? 'source missing' : 'write failed' }
+    }
+  }
+  if (item.file === undefined) return { error: 'not found' }
+  try {
+    // An image takes the foreground back from a video: leaving the clip in its
+    // slot would make the next `read` report BOTH urls, and the client would
+    // resume the old video instead of the image it just switched to.
+    await clearVideoSlot()
+    await copyFile(dshHomePath(DATA_DIR, ROTATION_DIR, item.file), wallpaperPath())
+    return { kind: 'image' }
+  } catch (e) {
+    const missing = typeof e === 'object' && e !== null && (e as { code?: string }).code === 'ENOENT'
+    return { error: missing ? 'file missing' : 'write failed' }
+  }
+}
+
+async function handleRotationSet(payload: unknown): Promise<{ ok: boolean; wallpaperUrl?: string; videoUrl?: string; history?: HistoryEntry[]; error?: string }> {
   const idx = (payload as { index?: unknown } | null)?.index
   if (typeof idx !== 'number' || !isFinite(idx)) return { ok: false, error: 'invalid index' }
   const cfg = await readConfig()
   const i = Math.floor(idx)
   const item = cfg.rotation.items[i]
   if (item === undefined) return { ok: false, error: 'not found' }
-  try {
-    // copyFile streams kernel-side; the old read-into-memory/write path put
-    // every multi-MB pool image through the heap on each activation.
-    await copyFile(dshHomePath(DATA_DIR, ROTATION_DIR, item.file), wallpaperPath())
-  } catch (e) {
-    console.error('dsh-any-background: failed to activate a rotation wallpaper', e)
-    const missing = typeof e === 'object' && e !== null && (e as { code?: string }).code === 'ENOENT'
-    return { ok: false, error: missing ? 'file missing' : 'write failed' }
+  const applied = await applyPoolItem(item)
+  if ('error' in applied) {
+    console.error('dsh-any-background: failed to activate a rotation item:', applied.error)
+    return { ok: false, error: applied.error }
   }
   // Persist the cursor the way advanceRotationIfDue does — merged into the
   // FRESHEST on-disk config so a slider save landing inside this window is not
@@ -962,7 +1625,26 @@ async function handleRotationSet(payload: unknown): Promise<{ ok: boolean; wallp
       }
     }
   } catch { /* best effort — see above */ }
-  return { ok: true, wallpaperUrl: WALLPAPER_ROUTE }
+  // A rotation step changes the current wallpaper, so it belongs in the recent
+  // list — same rule as an upload: insert at the head, de-duplicate, cap.
+  //
+  // The pool entry already carries the thumbnail for exactly these bytes, so
+  // pass it: the previous code recorded `''` here, which is why rotation steps
+  // produced tiles with no picture. Awaited (not fire-and-forget) so the list is
+  // final before the response and cannot be raced by the next action.
+  let history: HistoryEntry[] = []
+  try {
+    // Kind-aware: an image step archives the promoted slot copy, while a video
+    // step can only be recorded by POINTER. Recording a video through the image
+    // recorder would archive a second full copy of a 100 MB+ file.
+    if (applied.kind === 'video' && item.srcPath !== undefined) {
+      history = await recordVideoHistory(item.srcPath, item.thumb, applied.mime ?? null)
+    } else {
+      history = await recordImageHistoryFromSlot(item.thumb, rotationOrigin(item) ?? undefined)
+    }
+  } catch { /* recorder logs and swallows */ }
+  if (applied.kind === 'video') return { ok: true, videoUrl: VIDEO_ROUTE, history }
+  return { ok: true, wallpaperUrl: WALLPAPER_ROUTE, history }
 }
 
 /** Replace the whole rotation pool from an imported theme (v3 export): each
@@ -1287,8 +1969,23 @@ async function handleVideoUpload(req: any, res: any): Promise<void> {
           cfg.videoMime = mime
           await writeConfig(cfg)
         }
+        // Record the recent-usage entry BEFORE answering, and return the
+        // resulting list — same contract as the image upload, so the strip never
+        // has to poll and can never race its own reorder.
+        // `x-dab-src-path` and `x-dab-thumb` are set by the desktop client from
+        // the shell's path bridge; a browser sends neither, so the web build
+        // records no video history at all (by design — it has no path).
+        const rawSrc = req.headers['x-dab-src-path']
+        const srcPath = typeof rawSrc === 'string' ? decodeHeaderPath(rawSrc) : ''
+        const thumb = typeof req.headers['x-dab-thumb'] === 'string' ? req.headers['x-dab-thumb'] : ''
+        let history: HistoryEntry[] = []
+        try {
+          history = srcPath !== '' && isAbsolute(srcPath)
+            ? await recordVideoHistory(srcPath, thumb, mime)
+            : (await readConfig()).wallpaperHistory
+        } catch { /* recorder logs and swallows */ }
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true }))
+        res.end(JSON.stringify({ ok: true, history }))
       } catch (e) {
         console.error('dsh-any-background: failed to finalize the uploaded video', e)
         void rm(tmp, { force: true })
@@ -1399,8 +2096,27 @@ async function handleWallpaperUpload(req: any, res: any): Promise<void> {
         // Windows rename refuses to overwrite (EEXIST): drop the old one first.
         await rm(wallpaperPath(), { force: true })
         await rename(tmp, wallpaperPath())
+        // Record the entry BEFORE answering, and hand the resulting list back in
+        // the response.
+        //
+        // It used to be fire-and-forget after the response, which forced the
+        // client to poll for it — and that poll raced the strip's own reorder,
+        // so the list could land on screen stale or shuffled. The bookkeeping is
+        // a few file ops under the history lock; awaiting it makes the response
+        // the single authoritative answer, and the client needs no polling at
+        // all. It stays best-effort: a failure here is logged and swallowed so a
+        // history problem can never fail an upload that has already landed.
+        const thumb = typeof req.headers['x-dab-thumb'] === 'string' ? req.headers['x-dab-thumb'] : ''
+        // The path the user picked the file from, when the desktop shell can
+        // supply it — this is what lets the strip recognise a repeat pick.
+        const rawOrigin = req.headers['x-dab-src-path']
+        const origin = typeof rawOrigin === 'string' ? decodeHeaderPath(rawOrigin) : undefined
+        let history: HistoryEntry[] = []
+        try {
+          history = await recordImageHistoryFromSlot(thumb, origin)
+        } catch { /* recordImageHistoryFromSlot already logs and swallows */ }
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, wallpaperUrl: WALLPAPER_ROUTE }))
+        res.end(JSON.stringify({ ok: true, wallpaperUrl: WALLPAPER_ROUTE, history }))
       } catch (e) {
         console.error('dsh-any-background: failed to finalize the wallpaper upload', e)
         void rm(tmp, { force: true })
@@ -1600,11 +2316,9 @@ async function advanceRotationIfDue(): Promise<boolean> {
   const idx = pickNextRotationIndex(rot)
   const item = rot.items[idx]
   if (item === undefined) return false
-  try {
-    // copyFile streams kernel-side (see handleRotationSet).
-    await copyFile(dshHomePath(DATA_DIR, ROTATION_DIR, item.file), wallpaperPath())
-  } catch (e) {
-    console.error('dsh-any-background: failed to advance the rotation pool', e)
+  const applied = await applyPoolItem(item)
+  if ('error' in applied) {
+    console.error('dsh-any-background: failed to advance the rotation pool:', applied.error)
     return false
   }
   // Persist only the rotation fields, merged into the FRESHEST on-disk config:
@@ -1656,22 +2370,73 @@ async function handleRpcMethod(
         // undetermined. See `host-compat/`.
         return { ok: true, value: { config, wallpaperUrl: wpServeUrl, videoUrl: vidServeUrl, fontUrl: fntServeUrl, rotated, firstRun, host } }
       }
-      case 'writeConfig':
-        return { ok: true, value: await writeConfig((payload as { config?: unknown } | null)?.config as ThemeConfig ?? {}) }
-      case 'setWallpaper':
-        return { ok: true, value: await writeWallpaper(((payload as { dataUrl?: unknown } | null)?.dataUrl ?? null) as string | null) }
+      case 'writeConfig': {
+        // `wallpaperHistory` is HOST-OWNED and must be taken from disk, never
+        // from the payload. The browser keeps its own copy of the whole config
+        // and rewrites it on every slider save / `persistConfig()`; that copy
+        // is only refreshed through `syncMeta`, which no upload path calls.
+        // So a client write arriving right after an upload used to replace the
+        // just-recorded entry with the stale list — the recent strip silently
+        // stopped growing. The host is the only party that knows what was
+        // uploaded, so it is the only writer of this field.
+        const incoming = (payload as { config?: unknown } | null)?.config as ThemeConfig ?? ({} as ThemeConfig)
+        // Under the same lock the recorders use: the read of the current list
+        // and the write that preserves it have to be one step, or a recorder
+        // can land in between and be clobbered by exactly the bug above.
+        const value = await withHistoryLock(async () => {
+          const disk = await readConfig()
+          return writeConfig({ ...incoming, wallpaperHistory: disk.wallpaperHistory })
+        })
+        return { ok: true, value }
+      }
+      case 'setWallpaper': {
+        const p = payload as { dataUrl?: unknown; thumb?: unknown } | null
+        const t = typeof p?.thumb === 'string' ? p.thumb : ''
+        return { ok: true, value: await writeWallpaper((p?.dataUrl ?? null) as string | null, t) }
+      }
       case 'setVideo':
         return { ok: true, value: await writeVideo(((payload as { dataUrl?: unknown } | null)?.dataUrl ?? null) as string | null) }
-      case 'setWallpaperUrl':
-        return { ok: true, value: await writeWallpaperFromUrl(((payload as { url?: unknown } | null)?.url ?? null) as string | null) }
+      case 'setWallpaperUrl': {
+        const p = payload as { url?: unknown; thumb?: unknown } | null
+        const t = typeof p?.thumb === 'string' ? p.thumb : ''
+        return { ok: true, value: await writeWallpaperFromUrl((p?.url ?? null) as string | null, t) }
+      }
       case 'setVideoUrl':
         return { ok: true, value: await writeVideoFromUrl(((payload as { url?: unknown } | null)?.url ?? null) as string | null) }
       case 'rotationAdd':
         return { ok: true, value: await handleRotationAdd(payload) }
+      case 'rotationAddVideo':
+        return { ok: true, value: await handleRotationAddVideo(payload) }
       case 'rotationRemove':
         return { ok: true, value: await handleRotationRemove(payload) }
       case 'rotationSet':
         return { ok: true, value: await handleRotationSet(payload) }
+      case 'historySet':
+        return { ok: true, value: await handleHistorySet(payload) }
+      case 'historyAlive':
+        // Which video entries still point at a file that exists. The client
+        // greys the dead ones out instead of offering a click that fails.
+        return { ok: true, value: await historyLiveness() }
+      case 'historyRemove':
+        return { ok: true, value: await handleHistoryRemove(payload) }
+      case 'framingSet': {
+        // The editor committed a crop: persist it into the live slot AND onto
+        // the history entry that owns the foreground, so returning to that
+        // wallpaper later restores the position the user chose.
+        const p = payload as { kind?: unknown; bgState?: unknown } | null
+        const kind = p?.kind === 'video' ? 'video' : 'image'
+        const st = normalizeBgState((p?.bgState ?? {}) as Partial<BgState>)
+        await setFraming(kind, st)
+        return { ok: true, value: { ok: true, history: await stampFraming(kind, st) } }
+      }
+      case 'historyList':
+        // The strip after an upload. The host records the entry AFTER the
+        // upload response is already sent (history must never delay or fail the
+        // upload), so the client's own copy is stale by the time it re-renders —
+        // the list only used to update after a full reload. Re-read it here.
+        // Waits on the same lock the recorders use, so a record still in flight
+        // is included rather than missed.
+        return { ok: true, value: await withHistoryLock(async () => (await readConfig()).wallpaperHistory) }
       case 'rotationRestore':
         return { ok: true, value: await handleRotationRestore(payload) }
       case 'removeFont':
@@ -1682,6 +2447,47 @@ async function handleRpcMethod(
   } catch (e) {
     return { ok: false, error: { code: 'dsh-any-background/internal', message: e instanceof Error ? e.message : String(e), details: {} } }
   }
+}
+
+/**
+ * Read the running app's install anchor for release detection without ever
+ * touching an undeclared service property on the plugin's own context.
+ *
+ * `ctx.profileContext?.installAnchor` is NOT safe: cordis's context proxy
+ * serves service lookups through a `get` trap that THROWS for a property the
+ * fiber did not inject (`cannot get property "…" without inject`), and an
+ * optional chain only short-circuits a null *value* — it cannot catch a throw
+ * from the read itself (verified against cordis 4.0.1's handler). Nor can the
+ * service be added to the top-level `inject`: that would make the plugin wait
+ * for a service some profiles never register.
+ *
+ * A nested `ctx.inject([...])` gives both: the callback runs with the service
+ * when it exists and is never called when it does not, and the read inside it
+ * is a declared one. Returns null when the service is absent, which `detect.ts`
+ * treats as "no anchor" and falls back to the launcher layout.
+ */
+function readInstallAnchor(ctx: any): Promise<unknown> {
+  return new Promise(resolve => {
+    let settled = false
+    const done = (v: unknown): void => { if (!settled) { settled = true; resolve(v) } }
+    try {
+      ctx.inject(['profileContext'], (scoped: any) => {
+        try {
+          const pc: unknown = scoped?.profileContext
+          done(pc !== null && typeof pc === 'object' ? (pc as { installAnchor?: unknown }).installAnchor : undefined)
+        } catch {
+          done(undefined)
+        }
+      })
+    } catch {
+      done(undefined)
+    }
+    // The nested fiber may never start (no such service in this profile).
+    // A short grace window keeps boot from stalling on it; detection then runs
+    // the launcher-layout fallback exactly as it does on a host without the
+    // service at all.
+    setTimeout(() => done(undefined), 150)
+  })
 }
 
 // ── Startup sweep ─────────────────────────────────────────────────────────────
@@ -1744,7 +2550,7 @@ export function apply(ctx: any): void {
   // that throws must not take the `read` RPC down with it — that is the call the
   // UI restores the whole theme from — so the failure answer is `unknown`, which
   // sends the client half back to DOM-shape probing.
-  const hostInfo: Promise<HostInfo> = resolveHostInfo(ctx.profileContext?.installAnchor).catch(e => {
+  const hostInfo: Promise<HostInfo> = resolveHostInfo(readInstallAnchor(ctx)).catch(e => {
     console.warn('dsh-any-background: host release detection failed, falling back to DOM probing', e)
     return UNKNOWN_HOST_INFO
   })
