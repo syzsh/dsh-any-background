@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { ThemeSectionProps, ThemeStoreState, BackgroundType, GeneratedBgParams, BgMode } from '../../types'
-import { cfg, rBgMode } from '../../state'
+import { cfg, rBgMode, rVideoPref, setVideoPref } from '../../state'
 import { saveConfig, setWallpaperFromUrl, uploadWallpaper, uploadRefusalText, filePathOf, WALLPAPER_SERVE_URL } from '../../rpc'
 import { applyWp, pauseGeneratedBg, resumeGeneratedBg } from '../../wallpaper'
 import { defaultParamsFor } from '../../utils/bg-generators'
@@ -19,6 +19,21 @@ const SEG_W = 76
  * last because it is the only mode that repeats the picture — keeping it at the
  * far right keeps the four "one picture, fitted somehow" modes together.
  */
+// Five steps, the same five the browser's own media controls offer. Narrower
+// than the full range on purpose: below 0.5x a clip looks broken, above 1.5x it
+// is a strobe rather than a wallpaper.
+const VIDEO_RATES = [0.5, 0.75, 1, 1.25, 1.5]
+
+// Hold times after the last frame. 0 = straight loop (the <video loop>
+// behaviour); the rest are the "let it breathe" values this setting exists for.
+// Hold times after the last frame. There is no "continuous" entry: a short clip
+// restarting instantly is exactly the stutter this setting exists to remove, so
+// the shortest option still pauses. The keys are stored per gap, not per label,
+// which is where 1m differs from 60 s (see the label map below).
+// 0 first: it is the default AND the least surprising choice -- it reproduces
+// the plain `<video loop>` behaviour the clip had before these settings existed.
+const VIDEO_GAPS = [0, 10000, 30000, 60000]
+
 const BG_MODES: Array<{ mode: BgMode; labelKey: string }> = [
   { mode: 'fill', labelKey: 'bgModeFill' },
   { mode: 'fit', labelKey: 'bgModeFit' },
@@ -89,6 +104,26 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
   useEffect(() => { setModeState(rBgMode()) }, [bgRev])
 
   const isVideo = backgroundType === 'video'
+  // Video playback options, read once per render so the chips reflect the live
+  // config (they are written through `setVideoOpts` below).
+  // Settings for the clip currently in the slot; a clip that has never been
+  // configured shows the default (1x, hold 1 minute).
+  const videoPref = rVideoPref()
+  const videoRate = videoPref.rate
+  const videoGapMs = videoPref.gapMs
+  const videoFreeze = videoPref.freeze
+  /** Write to the CURRENT clip's entry, then let the wallpaper layer re-apply it.
+   *  These chips read straight off `cfg`, which React does not track: mutating it
+   *  changes the wallpaper but leaves the row rendering the OLD `is-active`, so a
+   *  click looked like a no-op (v0.6.1). The counter forces the re-render. */
+  const [videoOptRev, setVideoOptRev] = useState(0)
+  void videoOptRev
+  const setVideoOpts = (patch: { rate?: number; gapMs?: number; freeze?: boolean }): void => {
+    setVideoPref(patch)
+    applyWp()
+    setVideoOptRev(v => v + 1)
+    saveConfig()
+  }
   const isStatic = backgroundType === 'image' || isVideo
   const isGenerated = !isStatic
   const activeGenType: Exclude<BackgroundType, 'image' | 'video'> = isGenerated && generatedBg ? generatedBg.type : 'mesh'
@@ -359,6 +394,58 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
           </div>
         </section>
 
+        {/* Video playback: speed and repeat. Only while a video is the active
+            background -- on an image these three controls would silently do
+            nothing, which is the dead-control problem the caption-ink select
+            already taught us to avoid. */}
+        {isVideo ? (
+          <section className="dab-card dab-card-hover dab-rise" style={{ '--d': 4 } as CSSProperties}>
+            {/* Label and control sit on ONE line, like the caption-ink row on the
+                interface page: these are two single settings, not two blocks, and
+                stacking them under a heading put a lot of empty space on a card
+                that only has six buttons and a select. `.dab-inline-block` wraps
+                only when the card is too narrow to hold both. */}
+            <div className="dab-inline-block">
+              <span className="dab-slider-label">{t('videoPlayTitle')}</span>
+              <div className="dab-inline-control">
+                {VIDEO_RATES.map(r => (
+                  <button key={r} type="button" className={`dab-chip${videoRate === r ? ' is-active' : ''}`}
+                    onClick={() => setVideoOpts({ rate: r })}>
+                    {r}x
+                  </button>
+                ))}
+              </div>
+            </div>
+            {/* Freeze is the "no loop" case: with it on, the gap select has
+                nothing to act on, so it is disabled rather than hidden -- the
+                layout stays put and the relationship between the two stays
+                readable. */}
+            <div className="dab-inline-block" style={{ marginTop: 12 }}>
+              <span className="dab-slider-label">{t('videoGapLabel')}</span>
+              <div className="dab-inline-control">
+              {/* Chips, matching the speed row above: both rows are "pick one of
+                  a few", so they should look and behave the same. The freeze
+                  option shares this row rather than forming a separate switch --
+                  "hold 30 s" and "hold forever" are points on one axis, and two
+                  controls would let them disagree (freeze on + a gap selected). */}
+              {VIDEO_GAPS.map(ms => (
+                <button key={ms} type="button"
+                  className={`dab-chip${!videoFreeze && videoGapMs === ms ? ' is-active' : ''}`}
+                  onClick={() => setVideoOpts({ freeze: false, gapMs: ms })}>
+                  {ms === 0 ? t('videoGapNone')
+                    : ms === 60000 ? t('videoGap1m')
+                    : t('videoGapSecsShort').replace('{n}', String(ms / 1000))}
+                </button>
+              ))}
+              <button type="button" className={`dab-chip${videoFreeze ? ' is-active' : ''}`}
+                onClick={() => setVideoOpts({ freeze: true })}>
+                {t('videoGapFreeze')}
+              </button>
+              </div>
+            </div>
+          </section>
+        ) : null}
+
         {/* Wallpaper rotation pool */}
         <section className="dab-card dab-rise" style={{ '--d': 5 } as CSSProperties}>
           <div className="dab-row-head">
@@ -411,12 +498,14 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
               <span className="dab-chip-sep" />
               <button type="button" className={`dab-chip${rotation.interval === 'reload' ? ' is-active' : ''}`}
                 onClick={() => setRotation({ interval: 'reload' })}>{t('rotReload')}</button>
+              <button type="button" className={`dab-chip${rotation.interval === 'm10' ? ' is-active' : ''}`}
+                onClick={() => setRotation({ interval: 'm10' })}>{t('rotM10')}</button>
+              <button type="button" className={`dab-chip${rotation.interval === 'm30' ? ' is-active' : ''}`}
+                onClick={() => setRotation({ interval: 'm30' })}>{t('rotM30')}</button>
               <button type="button" className={`dab-chip${rotation.interval === 'hourly' ? ' is-active' : ''}`}
                 onClick={() => setRotation({ interval: 'hourly' })}>{t('rotHourly')}</button>
               <button type="button" className={`dab-chip${rotation.interval === 'daily' ? ' is-active' : ''}`}
                 onClick={() => setRotation({ interval: 'daily' })}>{t('rotDaily')}</button>
-              <button type="button" className={`dab-chip${rotation.interval === 'weekly' ? ' is-active' : ''}`}
-                onClick={() => setRotation({ interval: 'weekly' })}>{t('rotWeekly')}</button>
               <button type="button" className="dab-btn dab-btn-primary" disabled={rotBusy}
                 onClick={() => { setRotBusy(true); void rotateNow().finally(() => setRotBusy(false)) }}>
                 <RefreshIcon size={13} />{t('rotNow')}

@@ -51,6 +51,8 @@ export const zh: Record<string, string> = {
   strokeTheme: '主题色',
   strokeCustom: '自定义',
   bgChoose: '选择', bgRemove: '移除背景', bgUrlTitle: '网络地址', bgUrlPlaceholder: '粘贴图片或视频网址 https://…', bgUrlApply: '应用', bgUrlCancel: '取消', bgUrlApplying: '加载中…', bgUrlBadHttp: '仅支持 http/https 图片网址', bgUrlFail: '获取图片失败',
+  videoPlayTitle: '视频播放', videoGapLabel: '循环间隔', videoGapNone: '无', videoGap1m: '1 分钟',
+  videoGapSecsShort: '{n} 秒', videoGapFreeze: '停留最后一帧',
   bgEdit: '缩放裁切',
   bgModeTitle: '布局模式',
   bgModeFit: '适应', bgModeFill: '填充', bgModeStretch: '拉伸', bgModeTile: '平铺', bgModeCenter: '居中',
@@ -170,7 +172,7 @@ export const zh: Record<string, string> = {
   rotReload: '每次刷新',
   rotHourly: '每小时',
   rotDaily: '每天',
-  rotWeekly: '每周',
+  rotM10: '10 分钟', rotM30: '30 分钟',
   rotNow: '立即切换',
 }
 
@@ -225,6 +227,8 @@ export const en: Record<string, string> = {
   strokeTheme: 'Accent',
   strokeCustom: 'Custom',
   bgChoose: 'Choose', bgRemove: 'Remove background', bgUrlTitle: 'Network address', bgUrlPlaceholder: 'Paste an image or video URL https://…', bgUrlApply: 'Apply', bgUrlCancel: 'Cancel', bgUrlApplying: 'Loading…', bgUrlBadHttp: 'Only http/https image URLs are supported', bgUrlFail: 'Could not fetch the image',
+  videoPlayTitle: 'Video playback', videoGapLabel: 'Loop gap', videoGapNone: 'None', videoGap1m: '1 min',
+  videoGapSecsShort: '{n}s', videoGapFreeze: 'Hold last frame',
   bgEdit: 'Crop & scale',
   bgModeTitle: 'Layout mode',
   bgModeFit: 'Fit', bgModeFill: 'Fill', bgModeStretch: 'Stretch', bgModeTile: 'Tile', bgModeCenter: 'Center',
@@ -344,6 +348,6 @@ export const en: Record<string, string> = {
   rotReload: 'Every refresh',
   rotHourly: 'Hourly',
   rotDaily: 'Daily',
-  rotWeekly: 'Weekly',
+  rotM10: '10 min', rotM30: '30 min',
   rotNow: 'Switch now',
 }

@@ -96,16 +96,16 @@ controls (`z-index:-1`) and carries its own ink (`--dsh-any-caption-ink`), so th
 
 ## Changelog (latest two releases)
 
-### v0.5.2 (clicking a pool image now switches the wallpaper; video badges)
+### v0.6.6 (a new clip inherited the previous clip's settings)
 
-- **Clicking an image in the rotation pool now changes the wallpaper immediately.** The image branch updated its internal state but skipped the repaint step, so the wallpaper only caught up when something else happened to refresh it; the video branch had that step, which is why only images looked broken.
-- **Video entries in the pool now carry a corner badge**, at the bottom-left of the thumbnail like the 「recently used」 strip above.
+- **Fixed: switching to a never-configured video played at the previous video's speed and gap.** A new clip's identity is registered only after its bytes reach the host, so until then "which clip is current" still named the old one and the new video rendered with its settings. The identity is now cleared the moment a clip switch starts, so a new video uses the defaults (1x, no gap).
+- The history-path fallback added for older configs still works; it just no longer applies to a clip that is still loading.
 
-### v0.5.1 (profile card: apply / update)
+### v0.6.5 (rotation cadence: weekly dropped, 10 / 30 min added)
 
-- **An applied profile now offers 「Update」 once its settings are changed.** Before, the only options were saving a second profile or losing the tweaks to another apply; now the button turns from 「Apply」 into 「Update」 as soon as the live look diverges, and one click writes the current appearance back into that profile (name and id unchanged).
-- **Applying a profile now re-extracts the theme colour from the current background when 「Auto-extract color」 is on**, so the profile's stored colour no longer overrides it.
-- 「Delete profile」 is now a trash icon matching the edit/duplicate buttons beside it; the two-click confirm is kept.
+- **The pool now rotates every: page load / 10 min / 30 min / hour / day.** 「Weekly」 is gone, replaced by two shorter cadences.
+- The sub-hour cadences are **aligned to the clock** (:00, :10, :20 …) rather than counted from the last switch, so a manual pick does not push the next tick off the round minute.
+- A config still holding 「weekly」 reads back as 「daily」 instead of failing.
 
 ### Method 1: npm install (Recommended)
 

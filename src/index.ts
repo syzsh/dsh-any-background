@@ -20,7 +20,8 @@ import { Readable } from 'node:stream'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { resolveHostInfo, type HostInfo } from './host-compat/detect'
 import { UNKNOWN_HOST_INFO } from './host-compat/channel'
-import { rotationDue, pickNextRotationIndex } from './shared/rotation'
+import { rotationDue, pickNextRotationIndex, TIME_INTERVALS } from './shared/rotation'
+import type { RotationInterval } from './shared/rotation'
 
 export const name = 'dsh-any-background'
 // Only the services the plugin cannot run without. `profileContext` is NOT
@@ -198,7 +199,7 @@ interface HistoryEntry {
 interface RotationConfig {
   enabled: boolean
   mode: 'shuffle' | 'order'
-  interval: 'reload' | 'hourly' | 'daily' | 'weekly'
+  interval: RotationInterval
   current: number
   items: RotationItem[]
   lastRotate: string | null
@@ -211,6 +212,22 @@ interface ScheduleConfig {
   dayStart: string
   nightStart: string
 }
+
+/** One clip's playback settings. All three are stored so a clip keeps its own
+ *  rhythm without a global switch having to be consistent across the pool. */
+interface VideoPref {
+  rate: number
+  /** Hold the last frame this long before restarting (ms). */
+  gapMs: number
+  /** Freeze on the last frame instead of repeating; overrides `gapMs`. */
+  freeze: boolean
+}
+
+/** A clip with no saved settings plays at 1x and loops with NO gap, which is the
+ *  `<video loop>` behaviour — what every user had before these settings existed,
+ *  and therefore the least surprising default. */
+const DEFAULT_VIDEO_PREF: VideoPref = { rate: 1, gapMs: 0, freeze: false }
+const MAX_VIDEO_PREFS = 60
 
 interface ThemeConfig {
   /** Saved HSL theme color; null means "use the system theme". */
@@ -226,6 +243,19 @@ interface ThemeConfig {
   backgroundType: BackgroundType
   bgMode: BgMode
   videoMime: string | null
+  /** Per-clip playback settings, keyed by the clip's SOURCE path.
+   *
+   *  Keyed by path rather than by the slot or by index because the same clip
+   *  arrives through several doors — uploaded, activated from the rotation pool,
+   *  restored from the recent strip — and each of them ends with the same bytes
+   *  in `wallpaper.mp4`. Path identity means "this file remembers its own speed",
+   *  so a clip picked from the pool keeps the settings it had when uploaded.
+   *  A clip with no entry uses `DEFAULT_VIDEO_PREF`. */
+  videoPrefs: Record<string, VideoPref>
+  /** Source path of the video currently in the slot; keys into `videoPrefs`.
+   *  Null for a clip with no known path (web upload), which therefore always
+   *  uses the default and cannot be remembered — the browser never reveals it. */
+  videoKey: string | null
   /** MIME of the persisted custom font (null when none stored). */
   fontMime: string | null
   /** Whether the stored custom font is applied to the interface. */
@@ -318,6 +348,8 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   backgroundType: 'image',
   bgMode: 'fill',
   videoMime: null,
+  videoPrefs: {},
+  videoKey: null,
   fontMime: null,
   fontEnabled: true,
   generatedBg: null,
@@ -527,6 +559,12 @@ function normalizeConfig(raw: unknown): ThemeConfig {
     backgroundType: bgType,
     bgMode,
     videoMime: typeof r.videoMime === 'string' ? r.videoMime : null,
+    // Clamped rather than whitelisted: a rate outside these bounds makes the
+    // wallpaper either a slideshow or a strobe, and an absurd gap (a typo like
+    // 10000 meaning 10 s) would look like a frozen wallpaper. Out-of-range or
+    // non-numeric falls back to the default, per the config-key discipline.
+    videoPrefs: normalizeVideoPrefs(r.videoPrefs),
+    videoKey: typeof r.videoKey === 'string' && isAbsolute(r.videoKey) ? r.videoKey : null,
     fontMime: typeof r.fontMime === 'string' ? r.fontMime : null,
     fontEnabled: typeof r.fontEnabled === 'boolean' ? r.fontEnabled : DEFAULT_CONFIG.fontEnabled,
     generatedBg,
@@ -646,6 +684,59 @@ function safeRotationFile(name: unknown): string | null {
   return name
 }
 
+/** Sanitize the per-clip playback map.
+ *
+ *  Entries are dropped rather than repaired when their key is not an absolute
+ *  path: the key IS the identity, so a relative or empty key cannot match any
+ *  clip and would only accumulate as dead weight. Values are clamped to the same
+ *  bounds the client enforces (0.25–2x, 0–60 s); an out-of-range value falls back
+ *  to the default instead of being silently pinned to the edge, so a typo reads
+ *  the same as "never set".
+ *
+ *  The map is capped so a long-lived install cannot grow it without bound: clips
+ *  are keyed by path and nothing prunes them when a file is deleted. Insertion
+ *  order is preserved, so the cap drops the OLDEST entries first — the ones least
+ *  likely to be picked again. */
+function normalizeVideoPrefs(raw: unknown): Record<string, VideoPref> {
+  const src = (raw ?? {}) as Record<string, unknown>
+  const out: Record<string, VideoPref> = {}
+  if (typeof src !== 'object') return out
+  const keys = Object.keys(src)
+  for (const key of keys) {
+    if (!isAbsolute(key)) continue
+    const v = (src[key] ?? {}) as Partial<VideoPref>
+    const rate = typeof v.rate === 'number' && Number.isFinite(v.rate) && v.rate >= 0.25 && v.rate <= 2
+      ? v.rate : DEFAULT_VIDEO_PREF.rate
+    const gapMs = typeof v.gapMs === 'number' && Number.isFinite(v.gapMs) && v.gapMs >= 0 && v.gapMs <= 60000
+      ? Math.round(v.gapMs) : DEFAULT_VIDEO_PREF.gapMs
+    out[key] = { rate, gapMs, freeze: v.freeze === true }
+  }
+  const all = Object.keys(out)
+  if (all.length > MAX_VIDEO_PREFS) {
+    const kept: Record<string, VideoPref> = {}
+    for (const k of all.slice(-MAX_VIDEO_PREFS)) kept[k] = out[k]
+    return kept
+  }
+  return out
+}
+
+/** Point `videoKey` at the clip now occupying the slot.
+ *
+ *  Called from every path that installs video bytes (upload, pool activation,
+ *  history restore, URL fetch) so the client can look up that clip's own
+ *  playback settings. A null/relative path clears the key: the clip then plays
+ *  with the default, which is the honest answer for the web build where the
+ *  browser never reveals a path.
+ *
+ *  Idempotent on purpose — the same clip re-installed (picking it from the pool
+ *  twice) must not write the config a second time. */
+async function setVideoKey(srcPath: string | null): Promise<void> {
+  const next = srcPath !== null && isAbsolute(srcPath) ? srcPath : null
+  const fresh = await readConfig()
+  if (fresh.videoKey === next) return
+  await writeConfig({ ...fresh, videoKey: next })
+}
+
 function normalizeRotation(raw: unknown): RotationConfig {
   const r = (raw ?? {}) as Partial<RotationConfig>
   const items: RotationItem[] = []
@@ -670,7 +761,10 @@ function normalizeRotation(raw: unknown): RotationConfig {
   return {
     enabled: r.enabled === true,
     mode: r.mode === 'order' ? 'order' : 'shuffle',
-    interval: r.interval === 'reload' || r.interval === 'hourly' || r.interval === 'weekly' ? r.interval : 'daily',
+    // 'weekly' is gone: a config saved with it reads back as 'daily' rather than
+    // being dropped, so an existing install keeps rotating (just more often).
+    interval: r.interval === 'reload' || (TIME_INTERVALS as readonly string[]).includes(r.interval as string)
+      ? (r.interval as RotationInterval) : 'daily',
     current: typeof r.current === 'number' && isFinite(r.current) && r.current >= 0 ? Math.floor(r.current) : 0,
     items,
     lastRotate: typeof r.lastRotate === 'string' ? r.lastRotate : null,
@@ -1493,6 +1587,7 @@ async function installVideoFromPath(srcPath: string, declaredMime: string | null
   await copyFile(srcPath, target)
   const fresh = await readConfig()
   await writeConfig({ ...fresh, videoMime: mime })
+  await setVideoKey(srcPath)
   return mime
 }
 
@@ -1537,6 +1632,8 @@ async function historyLiveness(): Promise<{ alive: boolean[]; missing: number[] 
 /** Retire the stored video so an image wallpaper owns the foreground again. */
 async function clearVideoSlot(): Promise<void> {
   for (const name of VIDEO_CANDIDATES) await rm(dshHomePath(DATA_DIR, name), { force: true })
+  // No clip in the slot means no clip to remember settings for.
+  await setVideoKey(null)
 }
 
 /** Identity of a pool item for the recent strip's de-duplication.
@@ -1610,7 +1707,7 @@ async function handleRotationSet(payload: unknown): Promise<{ ok: boolean; wallp
   // FRESHEST on-disk config so a slider save landing inside this window is not
   // clobbered. Manual activation mirrors the client's own semantics: only
   // current moves; lastRotate fills in when it was never set, so a manual pick
-  // does not reset the daily/weekly cadence clock. A failed persist only
+  // does not reset the time-based cadence clock. A failed persist only
   // re-opens the reload race the client's debounced save already closes — the
   // wallpaper slot is switched either way, so this must not fail the response.
   try {
@@ -1798,6 +1895,9 @@ async function writeVideoFromUrl(url: string | null): Promise<{ ok: boolean; mim
       cfg.videoMime = mime
       await writeConfig(cfg)
     }
+    // A fetched clip has no local path, so it has no identity to remember
+    // settings under: it always plays with the default.
+    await setVideoKey(null)
     return { ok: true, mime }
   } catch (e) {
     console.error('dsh-any-background: failed to download the background video', e)
@@ -1813,6 +1913,7 @@ async function writeVideo(dataUrl: string | null): Promise<boolean> {
   try {
     if (dataUrl === null) {
       for (const name of VIDEO_CANDIDATES) await rm(dshHomePath(DATA_DIR, name), { force: true })
+      await setVideoKey(null)
       return true
     }
     const m = /^data:(video\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
@@ -1984,6 +2085,8 @@ async function handleVideoUpload(req: any, res: any): Promise<void> {
             ? await recordVideoHistory(srcPath, thumb, mime)
             : (await readConfig()).wallpaperHistory
         } catch { /* recorder logs and swallows */ }
+        // The clip that just landed is the one the settings card edits.
+        try { await setVideoKey(isAbsolute(srcPath) ? srcPath : null) } catch { /* non-fatal */ }
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, history }))
       } catch (e) {
@@ -2355,6 +2458,19 @@ async function handleRpcMethod(
         const rotated = await advanceRotationIfDue()
         // Image, video and font all travel as serve URLs, never as bytes.
         const config = await readConfig()
+        // Backfill the clip identity for a video that was installed before
+        // `videoKey` existed: without it the client has no key to store
+        // per-clip settings under, and the 「视频播放」 buttons do nothing. The
+        // recent strip is the server's own record of which source path produced
+        // the bytes now in the slot, so this is authoritative here (the client's
+        // fallback is only for the window between install and this read).
+        if (config.backgroundType === 'video' && config.videoKey === null && config.videoMime !== null) {
+          const newest = config.wallpaperHistory.find(e => e.kind === 'video' && typeof e.srcPath === 'string')
+          if (newest?.srcPath !== undefined) {
+            config.videoKey = newest.srcPath
+            try { await writeConfig({ ...config }) } catch { /* the read still works */ }
+          }
+        }
         // First run: no theme-config.json has ever been written. The CLIENT
         // owns the first persist — it writes the browser half's full default
         // set and re-reads once on this flag. The server used to write its own

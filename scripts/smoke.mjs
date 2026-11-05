@@ -106,6 +106,51 @@ try {
   assert.equal(onDisk().bgMode, 'tile', 'bgMode: tile is accepted')
   await rpc('writeConfig', { config: { bgMode: 'nonsense' } })
   assert.equal(onDisk().bgMode, 'fill', 'bgMode: an unknown value falls back to fill')
+  // Per-clip playback settings: a map keyed by the clip's SOURCE path, so the
+  // same file keeps its own speed and gap through upload / pool / history.
+  assert.deepEqual(first.config.videoPrefs, {}, 'default videoPrefs is empty')
+  assert.equal(first.config.videoKey, null, 'default videoKey is null')
+  const CLIP_A = '/Users/x/clip-a.mp4'
+  const CLIP_B = '/Users/x/clip-b.mp4'
+  await rpc('writeConfig', {
+    config: {
+      videoKey: CLIP_A,
+      videoPrefs: { [CLIP_A]: { rate: 0.75, gapMs: 30000, freeze: false } },
+    },
+  })
+  assert.equal(onDisk().videoKey, CLIP_A, 'videoKey survives the sanitizer')
+  assert.deepEqual(onDisk().videoPrefs[CLIP_A], { rate: 0.75, gapMs: 30000, freeze: false },
+    'videoPrefs: a clip entry survives with all three fields')
+  // Two clips keep SEPARATE settings -- the whole point of the map.
+  await rpc('writeConfig', {
+    config: { videoPrefs: { ...onDisk().videoPrefs, [CLIP_B]: { rate: 1.5, gapMs: 60000, freeze: true } } },
+  })
+  assert.equal(onDisk().videoPrefs[CLIP_A].rate, 0.75, 'per clip: A keeps its own rate')
+  assert.equal(onDisk().videoPrefs[CLIP_B].rate, 1.5, 'per clip: B keeps its own rate')
+  assert.equal(onDisk().videoPrefs[CLIP_B].freeze, true, 'per clip: B keeps its own freeze')
+  // Out-of-range values fall back to the DEFAULT rather than being pinned to the
+  // edge: a typo should read the same as "never configured".
+  await rpc('writeConfig', {
+    config: { videoPrefs: { [CLIP_A]: { rate: 99, gapMs: -5, freeze: 'yes' } } },
+  })
+  assert.equal(onDisk().videoPrefs[CLIP_A].rate, 1, 'videoPrefs: out-of-range rate falls back to 1x')
+  // The default gap is 0 ("no gap" = plain loop), so a nonsense value has to land
+  // on 0 -- not on the shortest non-zero option.
+  assert.equal(onDisk().videoPrefs[CLIP_A].gapMs, 0, 'videoPrefs: negative gap falls back to 0 (no gap)')
+  assert.equal(onDisk().videoPrefs[CLIP_A].freeze, false, 'videoPrefs: non-boolean freeze is false')
+  // 0 is a REAL value (no gap), not "unset": it must survive a round trip
+  // unchanged, or every default clip would be rewritten to something else.
+  await rpc('writeConfig', { config: { videoPrefs: { [CLIP_B]: { rate: 1, gapMs: 0, freeze: false } } } })
+  assert.equal(onDisk().videoPrefs[CLIP_B].gapMs, 0, 'videoPrefs: gapMs 0 (no gap) survives the sanitizer')
+  // A relative key cannot identify a clip, so it is dropped instead of
+  // accumulating as dead weight.
+  await rpc('writeConfig', { config: { videoPrefs: { 'relative/clip.mp4': { rate: 2, gapMs: 0, freeze: false } } } })
+  assert.equal(onDisk().videoPrefs['relative/clip.mp4'], undefined, 'videoPrefs: a non-absolute key is dropped')
+  await rpc('writeConfig', { config: { videoKey: 'relative/clip.mp4' } })
+  assert.equal(onDisk().videoKey, null, 'videoKey: a non-absolute path falls back to null')
+  // Restore the state the later cases assume.
+  await rpc('writeConfig', { config: { videoKey: null, videoPrefs: {} } })
+
   // The recent strip starts empty; it is filled by real swaps (not by a config
   // write), so a fresh install must not invent entries.
   assert.deepEqual(first.config.wallpaperHistory, [], 'default wallpaperHistory is empty')
@@ -520,6 +565,16 @@ try {
   assert.equal(onDisk().rotation.interval, 'hourly', 'writeConfig: hourly interval persists')
   await rpc('writeConfig', { config: { rotation: { enabled: true, mode: 'order', interval: 'minute', current: 0, items: [], lastRotate: null } } })
   assert.equal(onDisk().rotation.interval, 'daily', 'writeConfig: unknown interval falls back to daily')
+  // The two sub-hour cadences must survive the whitelist, or picking them in
+  // the UI would silently revert to daily on the next read.
+  for (const iv of ['m10', 'm30']) {
+    await rpc('writeConfig', { config: { rotation: { enabled: true, mode: 'order', interval: iv, current: 0, items: [], lastRotate: null } } })
+    assert.equal(onDisk().rotation.interval, iv, `writeConfig: ${iv} interval persists`)
+  }
+  // 'weekly' was removed: a config still holding it must fall back to 'daily'
+  // (rotating more often) rather than being dropped or freezing the pool.
+  await rpc('writeConfig', { config: { rotation: { enabled: true, mode: 'order', interval: 'weekly', current: 0, items: [], lastRotate: null } } })
+  assert.equal(onDisk().rotation.interval, 'daily', 'writeConfig: legacy weekly falls back to daily')
 
   // 5d. rotationRestore rebuilds the pool wholesale: bytes land under the
   //     exported names, the config list matches, and activation works.

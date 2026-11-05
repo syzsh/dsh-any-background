@@ -8,7 +8,7 @@
 import { defineStore } from './runtime'
 import type { Ctx, RpcResultLike, BoundActions, ThemeSectionProps, PartOpacities, PartBlurs, PartStrokes, BackgroundType, GeneratedBgParams, ProfileAppearance, ProfileEntry, RotationItem, ScheduleConfig, SchemeOverride, UploadOutcome, StoreInstance, HistoryEntry } from './types'
 import { NS, zh, en } from './i18n'
-import { cfg, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgState, adoptConfig, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rSchedule, rScheme, rColorScheme, rSchemeOverride, rExtractColorOnSwap, rWallpaperHistory, systemPrefersDark, currentAppearance, applyAppearance } from './state'
+import { cfg, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgState, adoptConfig, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rSchedule, rScheme, rColorScheme, rSchemeOverride, rExtractColorOnSwap, rWallpaperHistory, systemPrefersDark, currentAppearance, applyAppearance, settleVideoKey } from './state'
 import { RPC_CHANNEL, VIDEO_SERVE_URL, FONT_SERVE_URL, fontServeUrl, initRpc, saveConfig, flushSave, loadPersisted, persistWallpaper, persistVideo, persistConfig, uploadVideo, uploadFont, setFraming as rpcSetFraming, removeWallpaperHistory as rpcRemoveWallpaperHistory, removeFont as rpcRemoveFont, rotationAdd, rotationAddVideo, rotationRemove, rotationActivate, rotationRestore, rotationFileUrl, setVideoFromUrl as rpcSetVideoFromUrl, filePathOf, setFromHistory as rpcSetFromHistory, historyLiveness as rpcHistoryLiveness } from './rpc'
 import type { RotationPoolEntry } from './rpc'
 import { applyWp, teardownWp, applySettingsOverrides, applyPanelOverrides, applyStrokes, applyFontFace, watchParts, watchThemeResets, regenerateGeneratedBg, setBackgroundType, updateGeneratedBg, applyThemeColor, onGeneratedSnapshot, watchWallpaperDragQuality, clearThemeTokens, onVerdictApplied, onColorAdopted, LABEL_TOKENS, SETTINGS_PANEL_SEL } from './wallpaper'
@@ -706,6 +706,15 @@ export function apply(ctx: Ctx): void {
     // would otherwise look saved.
     const playVideoFromBlob = (blob: Blob, mime: string | null, srcFile: File | null = null): Promise<UploadOutcome> => {
       const localUrl = URL.createObjectURL(blob)
+      // A DIFFERENT clip is about to own the slot, and its own identity is only
+      // known after the upload lands (the server writes `videoKey`). Until then
+      // the key still names the PREVIOUS clip, so a new video would play with
+      // the old one's speed and gap — the "settings carried over" symptom.
+      // Clearing it makes this clip fall back to the defaults (1x, no gap)
+      // immediately, which is also the correct answer for a clip that has never
+      // been configured.
+      cfg.videoKey = null
+      settleVideoKey()
       cfg.backgroundType = 'video'
       setWpUrl(null)
       cfg.videoBgState = { ...DEFAULT_CONFIG.bgState }
@@ -821,6 +830,10 @@ export function apply(ctx: Ctx): void {
         // Legacy data-URL string path: persist, then play from the serve URL.
         const ok = await persistVideo(u)
         const live = ok ? VIDEO_SERVE_URL : u
+        // Same reason as `playVideoFromBlob`: this clip has no identity yet, and
+        // keeping the previous one would lend it the previous settings.
+        cfg.videoKey = null
+        settleVideoKey()
         cfg.backgroundType = 'video'
         setWpUrl(null)
         cfg.videoBgState = { ...DEFAULT_CONFIG.bgState }

@@ -4,28 +4,30 @@
  * The client used to carry a hand-mirrored copy of this logic, and a drift
  * between the two (the server advancing on one week boundary, the client's
  * fallback on another) would make them fight over `current`/`lastRotate`.
- * One implementation, inlined into both bundles by tsdown — change daily/weekly
+ * One implementation, inlined into both bundles by tsdown — change the cadence
  * semantics here only.
  */
+
+/** How often the pool advances. Sub-hour cadences ('m10' / 'm30') sit below
+ *  hourly; the old 'weekly' cadence was removed in favour of them. Stored as a
+ *  token rather than a number of minutes so a saved config stays readable and
+ *  so the UI can label each case in its own language. */
+export type RotationInterval = 'reload' | 'm10' | 'm30' | 'hourly' | 'daily'
+
+/** Every stored interval that is time-based (everything except 'reload', which
+ *  is a once-per-READ pick). Used by the normalizers on both halves; a value
+ *  outside this list falls back to 'daily'. 'weekly' is deliberately absent —
+ *  a config saved with it now reads back as 'daily'. */
+export const TIME_INTERVALS = ['m10', 'm30', 'hourly', 'daily'] as const
 
 /** Everything the cadence math needs; both halves' RotationConfig satisfy it. */
 export interface RotationCadence {
   enabled: boolean
   mode: 'shuffle' | 'order'
-  interval: 'reload' | 'hourly' | 'daily' | 'weekly'
+  interval: RotationInterval
   current: number
   items: ReadonlyArray<unknown>
   lastRotate: string | null
-}
-
-/** ISO week key (Monday-first). */
-export function isoWeekKey(d: Date): string {
-  const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()))
-  const day = t.getUTCDay() || 7
-  t.setUTCDate(t.getUTCDate() + 4 - day)
-  const yearStart = new Date(Date.UTC(t.getUTCFullYear(), 0, 1))
-  const week = Math.ceil(((t.getTime() - yearStart.getTime()) / 86400000 + 1) / 7)
-  return `${t.getUTCFullYear()}-W${week}`
 }
 
 /** Whether the pool should advance right now. */
@@ -34,9 +36,14 @@ export function rotationDue(rot: RotationCadence, now: Date = new Date()): boole
   if (rot.interval === 'reload') return true
   const last = rot.lastRotate !== null ? new Date(rot.lastRotate) : null
   if (last === null || isNaN(last.getTime())) return true
-  if (rot.interval === 'hourly') return hourKey(last) !== hourKey(now)
   if (rot.interval === 'daily') return last.toDateString() !== now.toDateString()
-  return isoWeekKey(last) !== isoWeekKey(now)
+  if (rot.interval === 'hourly') return hourKey(last) !== hourKey(now)
+  // Sub-hour buckets. A fixed-length slice means "every 10 minutes counted from
+  // the EPOCH", not "10 minutes after the last advance" — the latter would drift
+  // with every manual switch, so a pool you pick from by hand would never tick
+  // on a predictable minute. Aligned to the clock instead: :00, :10, :20 …
+  const step = rot.interval === 'm10' ? 10 : 30
+  return Math.floor(last.getTime() / (step * 60_000)) !== Math.floor(now.getTime() / (step * 60_000))
 }
 
 /** Epoch-hour bucket: hourly cadence advances on each full hour boundary

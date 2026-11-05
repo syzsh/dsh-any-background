@@ -1,4 +1,7 @@
-import type { BgState, ThemeConfig, PartOpacities, PartBlurs, PartStrokes, StrokeConfig, BgMode, ProfileEntry, RotationConfig, RotationItem, ScheduleConfig, SchemeOverride, ProfileAppearance, CaptionInkMode, HistoryEntry } from './types'
+import { TIME_INTERVALS } from '../shared/rotation'
+import type { RotationInterval } from '../shared/rotation'
+import type { BgState, ThemeConfig, PartOpacities, PartBlurs, PartStrokes, StrokeConfig, BgMode, ProfileEntry, RotationConfig, RotationItem, ScheduleConfig, SchemeOverride, ProfileAppearance, CaptionInkMode, HistoryEntry, VideoPref } from './types'
+import { DEFAULT_VIDEO_PREF } from './types'
 
 export const DEFAULT_CONFIG: ThemeConfig = {
   color: null,
@@ -40,6 +43,8 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   backgroundType: 'image',
   bgMode: 'fill',
   videoMime: null,
+  videoPrefs: {},
+  videoKey: null,
   fontMime: null,
   fontEnabled: true,
   generatedBg: null,
@@ -217,6 +222,80 @@ export function rExtractColorOnSwap(): boolean {
 }
 export function rBgState(): BgState { return cfg.bgState }
 export function rVideoBgState(): BgState { return cfg.videoBgState }
+/** The playback settings of the clip currently in the slot.
+ *
+ *  Keyed by the clip's SOURCE path (`videoKey`), so the same file keeps its own
+ *  speed and gap whether it was uploaded, picked from the rotation pool or
+ *  restored from the recent strip. A clip with no entry — or no known path, as
+ *  in the web build — gets `DEFAULT_VIDEO_PREF`.
+ *
+ *  Every field is clamped on read as well as in `adoptConfig`: a value written by
+ *  an older build, or by hand, must never reach the <video> element unchecked. */
+/** Whether `videoKey` has been SETTLED for the clip in the slot.
+ *
+ *  Needed because `null` is overloaded: it means both "never determined" (a clip
+ *  installed before the field existed — see the v0.6.3 note) and "deliberately
+ *  cleared because a different clip is loading" (set by `playVideoFromBlob` when
+ *  a new file is picked). The history fallback below must run for the FIRST case
+ *  and must NOT run for the second, which is why the caller records the intent
+ *  here rather than the fallback trying to tell the two apart by inspection. */
+let videoKeySettled = false
+
+/** Mark the clip identity as settled (no history fallback). Called when a new
+ *  clip starts loading: its own key is only known after the server installs it. */
+export function settleVideoKey(): void { videoKeySettled = true }
+
+/** Mark the clip identity as undecided, so `rVideoKey` falls back to the recent
+ *  strip once more. Called by `adoptConfig` — a config that came from disk may
+ *  predate the field. */
+export function resetVideoKeySettled(): void { videoKeySettled = false }
+
+/** The path that identifies the clip currently in the slot.
+ *
+ *  `cfg.videoKey` is written by the server when it INSTALLS a clip, so a video
+ *  that was already in the slot before that field existed has no key at all --
+ *  and every settings write then had nowhere to go (the v0.6.2 buttons appeared
+ *  dead). The recent strip remembers the source path of the last clips, and the
+ *  newest video entry is that clip, so it is a sound fallback.
+ *
+ *  It is suppressed once a NEW clip is loading (`videoKeySettled`): the newest
+ *  history entry still points at the clip being replaced, and falling back would
+ *  lend a brand-new video the previous one's settings. */
+export function rVideoKey(): string | null {
+  if (cfg.videoKey !== null) return cfg.videoKey
+  if (videoKeySettled) return null
+  const hist = Array.isArray(cfg.wallpaperHistory) ? cfg.wallpaperHistory : []
+  for (const e of hist) {
+    if (e.kind === 'video' && typeof e.srcPath === 'string' && e.srcPath !== '') return e.srcPath
+  }
+  return null
+}
+
+export function rVideoPref(): VideoPref {
+  const key = rVideoKey()
+  const stored = key !== null ? (cfg.videoPrefs ?? {})[key] : undefined
+  if (stored === undefined) return DEFAULT_VIDEO_PREF
+  const rate = typeof stored.rate === 'number' && Number.isFinite(stored.rate) && stored.rate >= 0.25 && stored.rate <= 2
+    ? stored.rate : DEFAULT_VIDEO_PREF.rate
+  const gapMs = typeof stored.gapMs === 'number' && Number.isFinite(stored.gapMs) && stored.gapMs >= 0
+    ? Math.min(60000, Math.round(stored.gapMs)) : DEFAULT_VIDEO_PREF.gapMs
+  return { rate, gapMs, freeze: stored.freeze === true }
+}
+
+/** Write one or more settings for the CLIP IN THE SLOT.
+ *
+ *  A no-op when there is no known path: the browser never reveals a picked
+ *  file's location, so there is nothing to key the settings under and inventing
+ *  a synthetic key would make the same clip get different settings each time. */
+export function setVideoPref(patch: Partial<VideoPref>): void {
+  const key = rVideoKey()
+  if (key === null) return
+  const cur = rVideoPref()
+  cfg.videoPrefs = { ...(cfg.videoPrefs ?? {}), [key]: { ...cur, ...patch } }
+  // Persist the resolved key alongside the entry, so this clip is identified
+  // directly from now on instead of relying on the history fallback.
+  if (cfg.videoKey === null) cfg.videoKey = key
+}
 
 // ── Profiles / rotation / schedule / scheme ──────────────────────────────────
 export function rProfiles(): ProfileEntry[] { return Array.isArray(cfg.profiles) ? cfg.profiles : [] }
@@ -365,6 +444,25 @@ const ROTATION_FILE_RE = /^[\w-]+\.(jpg|jpeg|png|gif|webp)$/i
  *  had persisted them correctly, this function then dropped them while
  *  adopting, and the client's next debounced save wrote the lossy list back to
  *  disk — so the loss survived the reload and looked like a save bug. */
+/** Sanitize the per-clip playback map on the way in. Mirrors the host's
+ *  `normalizeVideoPrefs` key for key — if the two disagree, one side drops what
+ *  the other saved. */
+function adoptVideoPrefs(raw: unknown): Record<string, VideoPref> {
+  const src = (raw ?? {}) as Record<string, unknown>
+  const out: Record<string, VideoPref> = {}
+  if (typeof src !== 'object' || src === null) return out
+  for (const key of Object.keys(src)) {
+    if (!key.startsWith('/')) continue
+    const v = (src[key] ?? {}) as Partial<VideoPref>
+    const rate = typeof v.rate === 'number' && Number.isFinite(v.rate) && v.rate >= 0.25 && v.rate <= 2
+      ? v.rate : DEFAULT_VIDEO_PREF.rate
+    const gapMs = typeof v.gapMs === 'number' && Number.isFinite(v.gapMs) && v.gapMs >= 0 && v.gapMs <= 60000
+      ? Math.round(v.gapMs) : DEFAULT_VIDEO_PREF.gapMs
+    out[key] = { rate, gapMs, freeze: v.freeze === true }
+  }
+  return out
+}
+
 function adoptRotation(raw: unknown): RotationConfig {
   const r = (raw ?? {}) as Partial<RotationConfig>
   const items: RotationItem[] = Array.isArray(r.items)
@@ -386,7 +484,9 @@ function adoptRotation(raw: unknown): RotationConfig {
   return {
     enabled: r.enabled === true,
     mode: r.mode === 'order' ? 'order' : 'shuffle',
-    interval: r.interval === 'reload' || r.interval === 'hourly' || r.interval === 'weekly' ? r.interval : 'daily',
+    // Must match the host's rule exactly (§2-A): 'weekly' now reads as 'daily'.
+    interval: r.interval === 'reload' || (TIME_INTERVALS as readonly string[]).includes(r.interval as string)
+      ? (r.interval as RotationInterval) : 'daily',
     current: num(r.current, 0),
     items,
     lastRotate: typeof r.lastRotate === 'string' ? r.lastRotate : null,
@@ -417,6 +517,8 @@ function adoptBgState(s: Partial<BgState>): BgState {
 
 /** Move a possibly-absent partial config into the shape the UI reads. */
 export function adoptConfig(raw: unknown): void {
+  // A config from disk may predate `videoKey`; let the history fallback run again.
+  resetVideoKeySettled()
   const c = (raw ?? {}) as Partial<ThemeConfig> & { opacity?: unknown }
   const color = Array.isArray(c.color) && c.color.length === 3
     ? [c.color[0], c.color[1], c.color[2]] as [number, number, number]
@@ -457,6 +559,11 @@ export function adoptConfig(raw: unknown): void {
     backgroundType: bgType,
     bgMode,
     videoMime: typeof c.videoMime === 'string' ? c.videoMime : null,
+    // Same bounds and same key rule as the host's `normalizeVideoPrefs`: the two
+    // halves must agree or a value the server accepted would be replaced by a
+    // client default on reload.
+    videoPrefs: adoptVideoPrefs(c.videoPrefs),
+    videoKey: typeof c.videoKey === 'string' && c.videoKey.startsWith('/') ? c.videoKey : null,
     fontMime: typeof c.fontMime === 'string' ? c.fontMime : null,
     fontEnabled: typeof c.fontEnabled === 'boolean' ? c.fontEnabled : DEFAULT_CONFIG.fontEnabled,
     generatedBg: generatedBg ? normalizeGeneratedBg(generatedBg) : null,

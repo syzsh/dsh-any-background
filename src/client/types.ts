@@ -191,14 +191,19 @@ export interface HistoryEntry {
 
 /** Wallpaper rotation pool + cadence. Advancing copies the chosen file into
  *  the active wallpaper slot, so the rest of the pipeline is untouched. */
+/** How often the pool advances (see `shared/rotation.ts`, which owns the math).
+ *  Mirrors `RotationInterval` there; `weekly` was removed in favour of the two
+ *  sub-hour cadences. */
+export type RotationInterval = 'reload' | 'm10' | 'm30' | 'hourly' | 'daily'
+
 export interface RotationConfig {
   enabled: boolean
   mode: 'shuffle' | 'order'
-  interval: 'reload' | 'hourly' | 'daily' | 'weekly'
+  interval: RotationInterval
   /** Index of the item currently active. */
   current: number
   items: RotationItem[]
-  /** ISO timestamp of the last automatic advance (drives daily/weekly cadence). */
+  /** ISO timestamp of the last automatic advance (drives the time cadences). */
   lastRotate: string | null
 }
 
@@ -255,6 +260,18 @@ export interface ColorPalette {
   luminance: number
 }
 
+/** One clip's playback settings (see `ThemeConfig.videoPrefs`). */
+export interface VideoPref {
+  rate: number
+  gapMs: number
+  freeze: boolean
+}
+
+/** Settings a clip uses until it gets its own: 1x, loop with no gap. Must match
+ *  the host's `DEFAULT_VIDEO_PREF` — a clip the server has no entry for has to
+ *  look the same in both halves. */
+export const DEFAULT_VIDEO_PREF: VideoPref = { rate: 1, gapMs: 0, freeze: false }
+
 export interface ThemeConfig {
   /** Saved HSL theme color; null means "use the system theme". */
   color: [number, number, number] | null
@@ -281,6 +298,11 @@ export interface ThemeConfig {
   bgMode: BgMode
   /** MIME type of the persisted video background (null when none stored). */
   videoMime: string | null
+  /** Per-clip playback settings, keyed by the clip's source path. A clip with no
+   *  entry plays with `DEFAULT_VIDEO_PREF`. */
+  videoPrefs: Record<string, VideoPref>
+  /** Source path of the clip currently in the slot (null when unknown). */
+  videoKey: string | null
   /** MIME type of the persisted custom font (null when none stored). */
   fontMime: string | null
   /** Whether the stored custom font is applied to the interface. */

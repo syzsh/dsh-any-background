@@ -2,7 +2,7 @@ import { MENU_FILL_TOKEN, PANEL_SURFACES, BETTER_SIDEBAR_PANEL, COMPOSER_TAKEOVE
 import { hostAdapter } from './host-compat/capabilities'
 import { HEADER_POPOVER_ATTR } from './header-tag'
 import { watchDom } from './dom-watch'
-import { rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, rBl, rWop, rOps, rSop, rStrokes, rColor, rHasColor, rBlurs, rBgMode, rChatTextOpacity, rTrajectoryOpacity, rPanelOpacity, rProducedOpacity, rHeaderOpacity, rHeaderBarOpacity, rCaptionInk, rProtectThirdParty, rScheme, rColorScheme, rSchemeOverride, cfg, setWpUrl, rBgDark, setBgDark, disposeVideoObjectUrl } from './state'
+import { rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, rBl, rWop, rOps, rSop, rStrokes, rColor, rHasColor, rBlurs, rBgMode, rChatTextOpacity, rTrajectoryOpacity, rPanelOpacity, rProducedOpacity, rHeaderOpacity, rHeaderBarOpacity, rCaptionInk, rProtectThirdParty, rScheme, rColorScheme, rSchemeOverride, cfg, setWpUrl, rBgDark, setBgDark, disposeVideoObjectUrl, rVideoPref } from './state'
 import type { BackgroundType, GeneratedBgParams, PartOpacities, PartBlurs, StrokeConfig } from './types'
 import { genTokens, toRgba, extractWallpaperColor, analyzeFrameDark } from './utils/color'
 import { loadImage } from './utils/image'
@@ -10,6 +10,17 @@ import { createDynamicBackground, defaultParamsFor } from './utils/bg-generators
 
 let wpEl: HTMLDivElement | null = null
 let videoEl: HTMLVideoElement | null = null
+/** Pending restart of a non-looping video wallpaper (see `applyVideoWp`).
+ *  Held at module scope so a teardown or a clip switch can cancel it — a timer
+ *  that fires after the element is gone would call play() on a detached node. */
+let videoRestartTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelVideoRestart(): void {
+  if (videoRestartTimer !== null) {
+    clearTimeout(videoRestartTimer)
+    videoRestartTimer = null
+  }
+}
 let appliedTokenNames: string[] = []
 let wpController: { canvas: HTMLCanvasElement; stop: () => void; pause?: () => void; resume?: () => void; snapshot: () => string } | null = null
 let snapshotListener: (() => void) | null = null
@@ -3191,6 +3202,7 @@ function ensureWpContainer(): void {
 }
 
 function clearVideoEl(): void {
+  cancelVideoRestart()
   if (videoEl === null) return
   videoEl.pause()
   videoEl.removeAttribute('src')
@@ -3411,6 +3423,80 @@ function framingBox(mode: string, bg: { zoom: number; x: number; y: number; iw: 
   return { w, h, left: bg.x * vw - w / 2, top: bg.y * vh - h / 2 }
 }
 
+/** Speed and repeat policy for the video wallpaper.
+ *
+ *  Speed is one setting for every clip (`videoRate`). The repeat policy has two
+ *  shapes:
+ *   · freeze — play once and hold the final frame, for clips that read as an
+ *     intro rather than a loop;
+ *   · hold — loop, but after the last frame wait `videoGapMs` before starting
+ *     over. A short clip that restarts instantly reads as a stutter, and the
+ *     "pause, then play again" rhythm is what the setting exists for.
+ *
+ *  During the hold the element keeps painting its last frame: `pause()` does not
+ *  clear the painted surface, and we deliberately do NOT rewind to 0 until the
+ *  timer fires, so the wallpaper never goes blank or black between passes.
+ *
+ *  Called from `applyVideoWp` on every apply, so changing the setting takes
+ *  effect immediately rather than on the next clip change. */
+function applyVideoPlayback(el: HTMLVideoElement): void {
+  // Settings follow the CLIP, not the app: `rVideoPref` resolves the entry for
+  // the source path currently in the slot and falls back to the default for a
+  // clip that has never been configured (and for every clip in the web build,
+  // where the browser never reveals a path).
+  const pref = rVideoPref()
+  const rate = pref.rate
+  // Guarded: assigning an invalid rate throws in some engines, and this runs on
+  // every apply (including during boot before config is adopted).
+  if (el.playbackRate !== rate) {
+    try { el.playbackRate = rate } catch { /* keep the previous rate */ }
+  }
+  const freeze = pref.freeze
+  const gap = pref.gapMs
+  // A settings change can land while a restart is pending (the user flipped the
+  // gap mid-hold). Drop the old timer first, or the OLD gap would fire and start
+  // the clip under the new policy.
+  cancelVideoRestart()
+  // Leaving 「停留最后一帧」 behind: the clip is SITTING PAUSED on its last frame,
+  // and everything below only decides what happens at the NEXT end — it never
+  // starts playback. Without this the video stayed frozen until the user
+  // re-picked it, so choosing any other gap looked like it did nothing.
+  //
+  // Done for EVERY policy that is not itself a freeze, before the branch, so
+  // "无" and "10 秒" behave alike. `ended` is the precise test: a clip that is
+  // merely buffering or stalled mid-play must not be pushed here (the host
+  // pauses it for its own reasons — a hidden tab, a stalled stream), while a
+  // clip held on its last frame is exactly the one a policy change should
+  // release.
+  if (!freeze && el.ended) {
+    try { el.currentTime = 0 } catch { /* resume from wherever it is */ }
+    void el.play().catch(() => undefined)
+  }
+  // A straight loop needs no handler at all (the browser restarts natively, with
+  // no one-frame gap). Only the hold/freeze paths need the `ended` machinery.
+  const needsHandler = freeze || gap > 0
+  if (!needsHandler) {
+    el.loop = true
+    el.onended = null
+    return
+  }
+  el.loop = false
+  el.onended = () => {
+    if (el !== videoEl) return // superseded by a newer element
+    if (freeze) return // hold this frame indefinitely
+    cancelVideoRestart()
+    videoRestartTimer = setTimeout(() => {
+      videoRestartTimer = null
+      // Re-check identity: the clip may have been swapped or torn down while we
+      // waited, and `clearVideoEl` cancels the timer, but a switch that reuses
+      // the same element would otherwise restart the wrong position.
+      if (el !== videoEl || !el.isConnected) return
+      try { el.currentTime = 0 } catch { /* keep the held frame */ }
+      void el.play().catch(() => undefined)
+    }, gap)
+  }
+}
+
 function applyVideoWp(url: string): void {
   clearDynamicBg()
   ensureWpContainer()
@@ -3418,7 +3504,10 @@ function applyVideoWp(url: string): void {
   if (videoEl === null || !videoEl.isConnected) {
     videoEl = document.createElement('video')
     videoEl.muted = true
-    videoEl.loop = true
+    // `loop` is NOT set here: the repeat policy is applied below, and leaving
+    // the attribute on would make the browser jump to frame 0 the instant the
+    // clip ends, before any `ended` handler of ours could hold the last frame.
+    videoEl.loop = false
     videoEl.autoplay = true
     videoEl.playsInline = true
     videoEl.preload = 'auto'
@@ -3433,9 +3522,14 @@ function applyVideoWp(url: string): void {
     // Compare the attribute, not videoEl.src: the property getter resolves to
     // an absolute URL that would never match the relative serve URL and would
     // restart playback on every re-apply.
+    cancelVideoRestart()
     videoEl.setAttribute('src', url)
     void videoEl.play().catch(() => undefined)
   }
+  // Repeat policy + speed, re-applied on EVERY entry into this function so a
+  // settings change takes effect without reloading the clip. `applyWp` calls
+  // this on each apply, which is what carries a slider/button change through.
+  applyVideoPlayback(videoEl)
   const mode = rBgMode()
   const bg = rVideoBgState()
   const framing = framingBox(mode, bg)

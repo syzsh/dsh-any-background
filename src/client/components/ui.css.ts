@@ -149,6 +149,10 @@ export const UI_CSS = `
 .dab-inline-control{display:flex;align-items:center;gap:10px;min-width:0;flex:0 1 auto}
 .dab-inline-control>.dab-select{min-width:0;max-width:100%}
 .dab-inline-block>.dab-slider-label{flex:none;margin:0}
+/* Chip rows placed in an inline-control keep the strip's own 8px rhythm
+   instead of the 10px gap that suits a lone select, so a row of speed buttons
+   reads the same as the layout-mode row above it. */
+.dab-inline-control:has(>.dab-chip){gap:8px}
 .dab-slider-block + .dab-slider-block{margin-top:13px}
 .dab-slider-label{font-size:12px;font-weight:550;color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary))}
 .dab-slider-val{font-family:var(--dab-mono);font-size:11px;color:var(--dsw-alias-label-tertiary);min-width:44px;text-align:right}
