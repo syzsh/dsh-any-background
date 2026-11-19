@@ -8,7 +8,7 @@
 import { defineStore } from './runtime'
 import type { Ctx, RpcResultLike, BoundActions, ThemeSectionProps, PartOpacities, PartBlurs, PartStrokes, BackgroundType, GeneratedBgParams, ProfileAppearance, ProfileEntry, RotationItem, ScheduleConfig, SchemeOverride, UploadOutcome, StoreInstance, HistoryEntry } from './types'
 import { NS, zh, en } from './i18n'
-import { cfg, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgState, adoptConfig, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rSchedule, rScheme, rColorScheme, rSchemeOverride, rExtractColorOnSwap, rWallpaperHistory, systemPrefersDark, currentAppearance, applyAppearance, settleVideoKey } from './state'
+import { cfg, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgState, adoptConfig, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rSchedule, rScheme, rColorScheme, rSchemeOverride, rExtractColorOnSwap, rWallpaperHistory, systemPrefersDark, currentAppearance, applyAppearance, settleVideoKey, resetVideoKeySettled } from './state'
 import { RPC_CHANNEL, VIDEO_SERVE_URL, FONT_SERVE_URL, fontServeUrl, initRpc, saveConfig, flushSave, loadPersisted, persistWallpaper, persistVideo, persistConfig, uploadVideo, uploadFont, setFraming as rpcSetFraming, removeWallpaperHistory as rpcRemoveWallpaperHistory, removeFont as rpcRemoveFont, rotationAdd, rotationAddVideo, rotationRemove, rotationActivate, rotationRestore, rotationFileUrl, setVideoFromUrl as rpcSetVideoFromUrl, filePathOf, setFromHistory as rpcSetFromHistory, historyLiveness as rpcHistoryLiveness } from './rpc'
 import type { RotationPoolEntry } from './rpc'
 import { applyWp, teardownWp, applySettingsOverrides, applyPanelOverrides, applyStrokes, applyFontFace, watchParts, watchThemeResets, regenerateGeneratedBg, setBackgroundType, updateGeneratedBg, applyThemeColor, onGeneratedSnapshot, watchWallpaperDragQuality, clearThemeTokens, onVerdictApplied, onColorAdopted, LABEL_TOKENS, SETTINGS_PANEL_SEL } from './wallpaper'
@@ -436,6 +436,14 @@ export function apply(ctx: Ctx): void {
       // PREVIOUS clip's frame -- exactly the stale-reading trap AGENTS §2-J
       // records for video recoloring.
       setWpVideoSnapshot(null)
+      // Adopt the identity the server just installed, in the SAME step as the
+      // switch. Clearing without adopting left `videoKey` null until the next
+      // `read`, so the chips wrote against nothing and the clip came back at the
+      // defaults (v0.6.7's symptom). The path is the pool item's own `srcPath`,
+      // which the server echoes back as `videoKey`.
+      cfg.videoKey = r.videoKey ?? item?.srcPath ?? null
+      if (cfg.videoKey === null) settleVideoKey()
+      else resetVideoKeySettled()
       setWpVideoUrl(r.videoUrl!, item?.mime ?? null)
       applyWp()
       // Recolor from the NEW clip's own frame. `captureAndApplyVideo` writes the
@@ -740,6 +748,12 @@ export function apply(ctx: Ctx): void {
       return Promise.all([thumbP, Promise.resolve(filePathOf(srcFile))]).then(([thumb, srcPath]) =>
         uploadVideo(blob, mime ?? blob.type ?? 'video/mp4', srcPath, thumb).then(outcome => {
           if (outcome.ok) {
+            // The server has installed this clip under `srcPath`, so that IS its
+            // identity: adopt it here rather than leaving `videoKey` null until
+            // the next `read` (the v0.6.7 symptom — the chips then had nothing to
+            // save against). A browser upload has no path, so it stays on the
+            // defaults, which is the honest answer for an unidentifiable clip.
+            if (srcPath !== null) { cfg.videoKey = srcPath; resetVideoKeySettled() }
             persistConfig()
             // The response carries the strip's new state (see setHistory).
             setHistory(outcome.history)
@@ -1243,6 +1257,12 @@ export function apply(ctx: Ctx): void {
           // it BEFORE applying so the first paint is already framed. Resetting
           // to the default here is what made a remembered position vanish.
           cfg.videoBgState = r.bgState !== undefined ? { ...r.bgState } : { ...DEFAULT_CONFIG.bgState }
+          // The server installed this clip and returns its path as `videoKey`;
+          // adopt it now so the first apply already uses THIS clip's speed and
+          // the chips below write against the right entry.
+          cfg.videoKey = r.videoKey ?? null
+          if (cfg.videoKey === null) settleVideoKey()
+          else resetVideoKeySettled()
           // The slot file changed under a fixed URL: rev it so <video> reloads.
           setWpVideoUrl(r.videoUrl, cfg.videoMime ?? null)
           applyWp()

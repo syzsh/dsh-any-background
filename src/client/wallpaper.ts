@@ -3425,8 +3425,9 @@ function framingBox(mode: string, bg: { zoom: number; x: number; y: number; iw: 
 
 /** Speed and repeat policy for the video wallpaper.
  *
- *  Speed is one setting for every clip (`videoRate`). The repeat policy has two
- *  shapes:
+ *  Speed and gap come from the clip's OWN entry (`videoPrefs[videoKey]`, see
+ *  `rVideoPref`), so two videos in the pool can play at different speeds. The
+ *  repeat policy has two shapes:
  *   · freeze — play once and hold the final frame, for clips that read as an
  *     intro rather than a loop;
  *   · hold — loop, but after the last frame wait `videoGapMs` before starting

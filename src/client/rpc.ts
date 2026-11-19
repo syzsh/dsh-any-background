@@ -275,7 +275,7 @@ export async function uploadWallpaper(blob: Blob, thumb = '', origin: string | n
 /** Re-install a recent wallpaper by index. Images come from the archived copy;
  *  videos are copied in from their original path at this moment (which is why
  *  a missing original reports `source missing`). */
-export async function setFromHistory(index: number): Promise<{ ok: boolean; wallpaperUrl?: string | null; videoUrl?: string | null; history?: HistoryEntry[]; bgState?: BgState; error?: string }> {
+export async function setFromHistory(index: number): Promise<{ ok: boolean; wallpaperUrl?: string | null; videoUrl?: string | null; videoKey?: string | null; history?: HistoryEntry[]; bgState?: BgState; error?: string }> {
   if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
   try {
     const res = await rpcCallFn(rpcEndpoint('historySet'), { index })
@@ -406,14 +406,14 @@ export async function rotationRemove(index: number): Promise<{ ok: boolean; item
 
 /** Activate a rotation item: the server copies its bytes into the wallpaper
  *  slot and returns the serve URL for immediate display. */
-export async function rotationActivate(index: number): Promise<{ ok: boolean; wallpaperUrl?: string; videoUrl?: string; history?: HistoryEntry[]; error?: string }> {
+export async function rotationActivate(index: number): Promise<{ ok: boolean; wallpaperUrl?: string; videoUrl?: string; videoKey?: string | null; history?: HistoryEntry[]; error?: string }> {
   if (!rpcCallFn) return { ok: false, error: 'rpc not ready' }
   try {
     const res = await rpcCallFn(rpcEndpoint('rotationSet'), { index })
     // A pool item may be a VIDEO, in which case the server answers with
     // `videoUrl` and no `wallpaperUrl` at all -- callers must branch on the
     // key present, not on `wallpaperUrl` alone.
-    if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as { ok: boolean; wallpaperUrl?: string; videoUrl?: string; history?: HistoryEntry[]; error?: string }
+    if (res && res.ok === true) return (res.value ?? { ok: false, error: 'no value' }) as { ok: boolean; wallpaperUrl?: string; videoUrl?: string; videoKey?: string | null; history?: HistoryEntry[]; error?: string }
     return { ok: false, error: (res as { error?: { message?: string } })?.error?.message ?? 'request failed' }
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) }

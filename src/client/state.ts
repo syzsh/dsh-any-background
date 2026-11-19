@@ -262,8 +262,30 @@ export function resetVideoKeySettled(): void { videoKeySettled = false }
  *  history entry still points at the clip being replaced, and falling back would
  *  lend a brand-new video the previous one's settings. */
 export function rVideoKey(): string | null {
-  if (cfg.videoKey !== null) return cfg.videoKey
+  if (cfg.videoKey !== null) {
+    // An identity arrived (server install, or a write below): the loading
+    // window is over, so the fallback may be used again for a FUTURE clip.
+    videoKeySettled = false
+    return cfg.videoKey
+  }
   if (videoKeySettled) return null
+  const hist = Array.isArray(cfg.wallpaperHistory) ? cfg.wallpaperHistory : []
+  for (const e of hist) {
+    if (e.kind === 'video' && typeof e.srcPath === 'string' && e.srcPath !== '') return e.srcPath
+  }
+  return null
+}
+
+/** The clip's path for a WRITE, or null when the browser hides it (web build).
+ *
+ *  Deliberately ignores `videoKeySettled`: suppressing the fallback exists to
+ *  stop a clip that is still LOADING from borrowing the previous clip's
+ *  settings, and by the time the user clicks a chip the loading is over. Without
+ *  this, one settle (any clip switch) left `videoKey` null for good and every
+ *  button became a silent no-op -- the v0.6.7 regression. The newly resolved key
+ *  is written back, so the settle is undone by the same call. */
+function rVideoKeyForWrite(): string | null {
+  if (cfg.videoKey !== null) { videoKeySettled = false; return cfg.videoKey }
   const hist = Array.isArray(cfg.wallpaperHistory) ? cfg.wallpaperHistory : []
   for (const e of hist) {
     if (e.kind === 'video' && typeof e.srcPath === 'string' && e.srcPath !== '') return e.srcPath
@@ -288,13 +310,15 @@ export function rVideoPref(): VideoPref {
  *  file's location, so there is nothing to key the settings under and inventing
  *  a synthetic key would make the same clip get different settings each time. */
 export function setVideoPref(patch: Partial<VideoPref>): void {
-  const key = rVideoKey()
+  const key = rVideoKeyForWrite()
   if (key === null) return
   const cur = rVideoPref()
   cfg.videoPrefs = { ...(cfg.videoPrefs ?? {}), [key]: { ...cur, ...patch } }
   // Persist the resolved key alongside the entry, so this clip is identified
-  // directly from now on instead of relying on the history fallback.
+  // directly from now on instead of relying on the history fallback. This also
+  // clears any outstanding settle (see `rVideoKeyForWrite`).
   if (cfg.videoKey === null) cfg.videoKey = key
+  videoKeySettled = false
 }
 
 // ── Profiles / rotation / schedule / scheme ──────────────────────────────────

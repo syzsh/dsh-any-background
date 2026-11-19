@@ -531,6 +531,10 @@ try {
   assert.equal(activatedVid.ok, true, 'rotationSet: activating a video item succeeds')
   assert.equal(activatedVid.videoUrl, '/dsh-any-background/video', 'rotationSet: a video item returns the video route')
   assert.equal(activatedVid.wallpaperUrl, undefined, 'rotationSet: a video item does not claim the image route')
+  // The response must name the clip it just installed: per-clip playback settings
+  // are indexed by that path, and without it the UI has nothing to look up (it
+  // fell back to the defaults until the next `read` — v0.6.8).
+  assert.equal(activatedVid.videoKey, clipPath, 'rotationSet: a video item returns its videoKey')
 
   // Switching from that video back to an IMAGE must retire the clip: both slots
   // holding content makes the next `read` report two urls, and the client would

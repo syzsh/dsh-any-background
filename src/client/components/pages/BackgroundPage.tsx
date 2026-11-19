@@ -107,7 +107,7 @@ export function BackgroundPage({ p, notify }: { p: ThemeSectionProps; notify: (m
   // Video playback options, read once per render so the chips reflect the live
   // config (they are written through `setVideoOpts` below).
   // Settings for the clip currently in the slot; a clip that has never been
-  // configured shows the default (1x, hold 1 minute).
+  // configured shows the default (1x, no gap).
   const videoPref = rVideoPref()
   const videoRate = videoPref.rate
   const videoGapMs = videoPref.gapMs

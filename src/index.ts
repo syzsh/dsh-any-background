@@ -1516,7 +1516,7 @@ async function touchHistory(index: number): Promise<HistoryEntry[]> {
   })
 }
 
-async function handleHistorySet(payload: unknown): Promise<{ ok: boolean; wallpaperUrl?: string; videoUrl?: string; history?: HistoryEntry[]; bgState?: BgState; error?: string }> {
+async function handleHistorySet(payload: unknown): Promise<{ ok: boolean; wallpaperUrl?: string; videoUrl?: string; videoKey?: string | null; history?: HistoryEntry[]; bgState?: BgState; error?: string }> {
   const idx = (payload as { index?: unknown } | null)?.index
   if (typeof idx !== 'number' || !isFinite(idx)) return { ok: false, error: 'invalid index' }
   const cfg = await readConfig()
@@ -1556,7 +1556,9 @@ async function handleHistorySet(payload: unknown): Promise<{ ok: boolean; wallpa
     const restored = history.find(e => e.kind === 'video' && e.srcPath === srcPath)?.bgState
     const applied = restored ?? DEFAULT_CONFIG.bgState
     await adoptFraming('video', applied)
-    return { ok: true, videoUrl: VIDEO_ROUTE, history, bgState: applied }
+    // Same reason as `handleRotationSet`: per-clip settings are indexed by this
+    // path, so the client must learn it in the same step that switches the clip.
+    return { ok: true, videoUrl: VIDEO_ROUTE, videoKey: srcPath, history, bgState: applied }
   } catch (e) {
     const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined
     console.error('dsh-any-background: failed to activate a history wallpaper', e)
@@ -1666,12 +1668,14 @@ function rotationOrigin(item: RotationItem): string | null {
  *  the cursor afterwards, so the switching itself lives here once.
  *
  *  Returns the kind that ended up in the foreground, or an error code. */
-async function applyPoolItem(item: RotationItem): Promise<{ kind: 'image' | 'video'; mime?: string } | { error: string }> {
+async function applyPoolItem(item: RotationItem): Promise<{ kind: 'image' | 'video'; mime?: string; videoKey?: string } | { error: string }> {
   if (item.srcPath !== undefined) {
     try {
       const mime = await installVideoFromPath(item.srcPath, item.mime ?? null)
       if (mime === null) return { error: 'source missing' }
-      return { kind: 'video', mime }
+      // `videoKey` rides back so the caller can adopt it in the same step --
+      // see the note on `handleRotationSet`.
+      return { kind: 'video', mime, videoKey: item.srcPath }
     } catch (e) {
       const missing = typeof e === 'object' && e !== null && (e as { code?: string }).code === 'ENOENT'
       return { error: missing ? 'source missing' : 'write failed' }
@@ -1691,7 +1695,7 @@ async function applyPoolItem(item: RotationItem): Promise<{ kind: 'image' | 'vid
   }
 }
 
-async function handleRotationSet(payload: unknown): Promise<{ ok: boolean; wallpaperUrl?: string; videoUrl?: string; history?: HistoryEntry[]; error?: string }> {
+async function handleRotationSet(payload: unknown): Promise<{ ok: boolean; wallpaperUrl?: string; videoUrl?: string; videoKey?: string | null; history?: HistoryEntry[]; error?: string }> {
   const idx = (payload as { index?: unknown } | null)?.index
   if (typeof idx !== 'number' || !isFinite(idx)) return { ok: false, error: 'invalid index' }
   const cfg = await readConfig()
@@ -1740,7 +1744,11 @@ async function handleRotationSet(payload: unknown): Promise<{ ok: boolean; wallp
       history = await recordImageHistoryFromSlot(item.thumb, rotationOrigin(item) ?? undefined)
     }
   } catch { /* recorder logs and swallows */ }
-  if (applied.kind === 'video') return { ok: true, videoUrl: VIDEO_ROUTE, history }
+  // `videoKey` is returned because the per-clip settings are indexed by it: the
+  // client cannot look them up until it knows WHICH clip it is playing, and
+  // waiting for the next `read` leaves a window where the 「视频播放」 chips write
+  // against the previous clip (or nowhere at all).
+  if (applied.kind === 'video') return { ok: true, videoUrl: VIDEO_ROUTE, videoKey: applied.videoKey ?? null, history }
   return { ok: true, wallpaperUrl: WALLPAPER_ROUTE, history }
 }
 

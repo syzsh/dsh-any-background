@@ -96,16 +96,15 @@ controls (`z-index:-1`) and carries its own ink (`--dsh-any-caption-ink`), so th
 
 ## Changelog (latest two releases)
 
-### v0.6.6 (a new clip inherited the previous clip's settings)
+### v0.6.8 (each clip remembers its own playback settings across switches)
 
-- **Fixed: switching to a never-configured video played at the previous video's speed and gap.** A new clip's identity is registered only after its bytes reach the host, so until then "which clip is current" still named the old one and the new video rendered with its settings. The identity is now cleared the moment a clip switch starts, so a new video uses the defaults (1x, no gap).
-- The history-path fallback added for older configs still works; it just no longer applies to a clip that is still loading.
+- **Fixed: switching a video from the rotation pool or the recent strip reset speed and loop gap to the defaults.** The server installed the new clip but never told the UI which clip it was, so the UI had no entry to look up. The response now carries that clip's path and the client adopts it immediately, so every clip keeps its own speed and gap.
+- A locally uploaded clip also establishes its identity right away instead of waiting for the next config read.
 
-### v0.6.5 (rotation cadence: weekly dropped, 10 / 30 min added)
+### v0.6.7 (video playback buttons did nothing)
 
-- **The pool now rotates every: page load / 10 min / 30 min / hour / day.** 「Weekly」 is gone, replaced by two shorter cadences.
-- The sub-hour cadences are **aligned to the clock** (:00, :10, :20 …) rather than counted from the last switch, so a manual pick does not push the next tick off the round minute.
-- A config still holding 「weekly」 reads back as 「daily」 instead of failing.
+- **Fixed: after switching clips, the 「Video playback」 and 「Loop gap」 chips no longer responded.** v0.6.6 cleared "which clip is current" on every switch (so a new clip could not borrow the previous one's settings) and temporarily disabled the automatic re-detection; that switch was only reset by a config re-read, so once cleared it never came back — saving had no object to save against and gave up.
+- Clicking any chip now re-establishes the current clip and stores the setting.
 
 ### Method 1: npm install (Recommended)
 
