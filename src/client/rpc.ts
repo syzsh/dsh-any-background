@@ -1,5 +1,5 @@
 import type { RpcResultLike, UploadOutcome, HistoryEntry, BgState } from './types'
-import { cfg, adoptConfig, setWpUrl, setWpImageUrl, setWpVideoUrl, rWpImage } from './state'
+import { cfg, adoptConfig, setWpImageUrl, setWpVideoUrl } from './state'
 import { adoptHostInfo } from './host-compat/release'
 
 export const RPC_CHANNEL = '/dsh-any-background'
@@ -103,8 +103,8 @@ export async function loadPersisted(): Promise<{ rotated: boolean; firstRun: boo
     // work runs, and it is the only source of the real version string.
     adoptHostInfo(d.host)
     if (d.config) adoptConfig(d.config)
-    // Uploaded image and video keep their own slots so type switches never
-    // discard them; in image mode the caller points wpUrl at it.
+    // Uploaded image and video keep their own slots, so switching between them
+    // never discards the other.
     if (typeof d.wallpaperUrl === 'string') setWpImageUrl(d.wallpaperUrl)
     else if (d.wallpaperUrl === null) setWpImageUrl(null)
     // The video travels as a serve URL; the frame snapshot is re-captured by
@@ -115,8 +115,6 @@ export async function loadPersisted(): Promise<{ rotated: boolean; firstRun: boo
     // @font-face from it (config.fontEnabled decides whether it is active).
     if (typeof d.fontUrl === 'string') fontServeUrl = d.fontUrl
     else if (d.fontUrl === null) fontServeUrl = null
-    // Mirror the same rev'd URL setWpImageUrl stored, so wpUrl never diverges.
-    if (cfg.backgroundType === 'image') setWpUrl(rWpImage())
     return { rotated: d.rotated === true, firstRun: d.firstRun === true }
   }
   return { rotated: false, firstRun: false }

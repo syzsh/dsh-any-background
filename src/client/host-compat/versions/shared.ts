@@ -86,8 +86,9 @@ export const COMPOSER_TAKEOVER_CARD =
 
 /** The takeover cards' free-text answer field — only the question composer has
  *  one (approval and plan review are button rows). Form controls do not inherit
- *  text properties, so the stroke group needs the editor spelled out; appending
- *  a suffix to `COMPOSER_TAKEOVER_CARD` would bind to its LAST arm only. */
+ *  text properties, so the placeholder rule needs the editor spelled out;
+ *  appending a suffix to `COMPOSER_TAKEOVER_CARD` would bind to its LAST arm
+ *  only. */
 export const COMPOSER_TAKEOVER_EDITOR = '[data-question-key]>section textarea'
 
 /** Every surface the panel opacity slider owns — the host's own right Sidebar.
@@ -226,6 +227,19 @@ export function elementFrostDecl(value: string): string {
  *   is the one `--dsw-specific-menu` consumer that disappears at rc.2. Left alone, it
  *   is the single menu element the fade no longer reaches: an untinted, near-opaque
  *   band sitting on top of every row in the list the moment that list scrolls.
+ *
+ * `dsh-v0.3.0-rc.2`: a THIRD shape joined the two above, and it needs no new answer.
+ *   `ui-schedule/TaskMenu.module.css` paints its own `.list` — a `role="menu"`,
+ *   `position:absolute; z-index:100` box — from `--dsw-specific-menu` with
+ *   `backdrop-filter:var(--dsw-menu-backdrop-filter)`: the ELEMENT paints itself
+ *   instead of leaving that to a child layer, and it still reads BOTH tokens the
+ *   layered answer writes. That is the payoff of answering with tokens rather
+ *   than naming an element: re-declaring `--dsw-menu-backdrop-filter` reaches the
+ *   frost whoever applies it, and listing both fill tokens reaches every painter.
+ *   `MenuSurface` itself also gained a `.backing` element portaled to
+ *   `document.body` on macOS (`position:fixed; z-index:-1;
+ *   background:var(--dsw-alias-bg-base)`) — one more consumer of a token this
+ *   plugin owns (§2-V), not a menu fill.
  */
 /** The answer for `0.2.0-rc` and for `0.2.1-alpha`. The old token
  *  stays in the list on purpose: 14 surfaces in the same claim set still paint their
@@ -287,7 +301,9 @@ export const UNRESOLVED_MENU_SURFACE: MenuSurfaceFacts = {
 /** Session-header slot anchors present on EVERY release in range. The slot
  *  renderer stamps `data-slot="<key>"` unconditionally (`ui-renderer/scoped-slots.tsx`),
  *  and all five keys are registered from 0.1.5-rc.2 through 0.2.1-alpha.1 —
- *  verified per tag. Adapters append the keys their own release adds. */
+ *  verified per tag, and still at `0.3.0-rc.2` (which adds `…header.views.actions`,
+ *  a portaled menu the tagger already claims). Adapters append the keys their own
+ *  release adds. */
 export const BASE_HEADER_SLOT_KEYS = [
   'conversation.session.header',
   'conversation.session.header.actions',

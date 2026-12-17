@@ -6,20 +6,20 @@
  * lifting lives in the sibling modules (state/rpc/wallpaper/utils/components).
  */
 import { defineStore } from './runtime'
-import type { Ctx, RpcResultLike, BoundActions, ThemeSectionProps, PartOpacities, PartBlurs, PartStrokes, BackgroundType, GeneratedBgParams, ProfileAppearance, ProfileEntry, RotationItem, ScheduleConfig, SchemeOverride, UploadOutcome, StoreInstance, HistoryEntry } from './types'
+import type { Ctx, RpcResultLike, BoundActions, ThemeSectionProps, PartOpacities, PartBlurs, BackgroundType, ProfileAppearance, ProfileEntry, RotationItem, ScheduleConfig, SchemeOverride, UploadOutcome, StoreInstance, HistoryEntry } from './types'
 import { NS, zh, en } from './i18n'
-import { cfg, rHasColor, rColor, rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, setWpUrl, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgState, adoptConfig, DEFAULT_CONFIG, setBgDark, rBgDark, rProfiles, rRotation, rSchedule, rScheme, rColorScheme, rSchemeOverride, rExtractColorOnSwap, rWallpaperHistory, systemPrefersDark, currentAppearance, applyAppearance, settleVideoKey, resetVideoKeySettled } from './state'
+import { cfg, rHasColor, rColor, rWp, rWpVideo, rBgState, rVideoBgState, setWpImageUrl, setWpVideoUrl, setWpVideoSnapshot, setBgState, adoptConfig, DEFAULT_CONFIG, setBgDark, rBgDark, rThemeEnabled, rProfiles, rRotation, rSchedule, rScheme, rColorScheme, rSchemeOverride, rExtractColorOnSwap, rWallpaperHistory, systemPrefersDark, currentAppearance, applyAppearance, settleVideoKey, resetVideoKeySettled } from './state'
 import { RPC_CHANNEL, VIDEO_SERVE_URL, FONT_SERVE_URL, fontServeUrl, initRpc, saveConfig, flushSave, loadPersisted, persistWallpaper, persistVideo, persistConfig, uploadVideo, uploadFont, setFraming as rpcSetFraming, removeWallpaperHistory as rpcRemoveWallpaperHistory, removeFont as rpcRemoveFont, rotationAdd, rotationAddVideo, rotationRemove, rotationActivate, rotationRestore, rotationFileUrl, setVideoFromUrl as rpcSetVideoFromUrl, filePathOf, setFromHistory as rpcSetFromHistory, historyLiveness as rpcHistoryLiveness } from './rpc'
 import type { RotationPoolEntry } from './rpc'
-import { applyWp, teardownWp, applySettingsOverrides, applyPanelOverrides, applyStrokes, applyFontFace, watchParts, watchThemeResets, regenerateGeneratedBg, setBackgroundType, updateGeneratedBg, applyThemeColor, onGeneratedSnapshot, watchWallpaperDragQuality, clearThemeTokens, onVerdictApplied, onColorAdopted, LABEL_TOKENS, SETTINGS_PANEL_SEL } from './wallpaper'
-import { mountStaticStyles } from './host-compat/styles'
+import { applyWp, teardownWp, applySettingsOverrides, applyPanelOverrides, applyFontFace, watchParts, watchThemeResets, applyThemeColor, watchWallpaperDragQuality, clearThemeTokens, onVerdictApplied, onColorAdopted, LABEL_TOKENS, SETTINGS_PANEL_SEL } from './wallpaper'
+import { mountStaticStyles, setStaticStylesEnabled } from './host-compat/styles'
 import { genTokens, hslToHsv, hsvToHsl, extractWallpaperColor } from './utils/color'
 import { captureVideoSnapshot } from './utils/video'
 import { readImgAsync, makeThumb, blobToDataUrl } from './utils/image'
 import { ThemeSection } from './components/ThemeSection'
 import { registerThemeSidebarTab } from './sidebar/tab'
 import { registerNativeSidebarTab } from './sidebar/native-tab'
-import { SUN_PATHS } from './components/icons'
+import { SUN_PATHS, SunIcon } from './components/icons'
 import { startBetterSidebarWatch } from './env'
 import { startThirdPartyWatch } from './third-party'
 import { startHeaderPopoverTagging } from './header-tag'
@@ -56,6 +56,12 @@ export function apply(ctx: Ctx): void {
   // registerCustom takes HSL (the storage/wheel space and genTokens space).
   const registerCustom = (h?: number, s?: number, l?: number): boolean => {
     customDispose?.()
+    // Master switch OFF: never (re-)register the skin. Every path that would
+    // re-activate it — boot restore, the deferred restore timers, the 1 s
+    // watchdog, the theme/change handler — either comes through here or
+    // gates on the registry still holding CUSTOM_ID, so this one gate keeps a
+    // disabled theme disabled instead of re-asserting itself a tick later.
+    if (!rThemeEnabled()) { customDispose = null; return false }
     try {
       let colorScheme: 'light' | 'dark'
       let tokens: Record<string, string>
@@ -102,9 +108,9 @@ export function apply(ctx: Ctx): void {
   }
   // Restore saved color on boot.
   if (rHasColor()) registerCustom(initH, initS, initL)
-  // A fresh background brightness verdict (wallpaper swapped in, generated bg
-  // regenerated) re-registration trigger: without a picked color the adopted
-  // skin must be rebuilt so its fonts follow the new wallpaper.
+  // A fresh background brightness verdict (a wallpaper swapped in) re-registration
+  // trigger: without a picked color the adopted skin must be rebuilt so its fonts
+  // follow the new wallpaper.
   const disposeVerdict = onVerdictApplied(() => {
     if (!rHasColor()) registerCustom()
   })
@@ -183,9 +189,7 @@ export function apply(ctx: Ctx): void {
       colorRev: -1,
       color: null as [number, number, number] | null,
       backgroundType: cfg.backgroundType,
-      generatedBg: cfg.generatedBg,
       bgRev: -1,
-      regenerateOnReload: cfg.regenerateOnReload,
       profiles: [] as ProfileEntry[],
       rotation: { ...DEFAULT_CONFIG.rotation, items: [] },
       schedule: { ...DEFAULT_CONFIG.schedule },
@@ -194,10 +198,9 @@ export function apply(ctx: Ctx): void {
       metaRev: -1,
     }),
     actions: {
-      syncBg: (d: any, url: string | null, r: number, bgType?: BackgroundType, genBg?: GeneratedBgParams | null, bgr?: number, reload?: boolean) => {
+      syncBg: (d: any, url: string | null, r: number, bgType?: BackgroundType, bgr?: number) => {
         if (r > d.rev) { d.url = url; d.rev = r }
-        if (bgr !== undefined && bgr > d.bgRev) { d.backgroundType = bgType!; d.generatedBg = genBg ?? null; d.bgRev = bgr }
-        if (reload !== undefined) { d.regenerateOnReload = reload }
+        if (bgr !== undefined && bgr > d.bgRev) { d.backgroundType = bgType!; d.bgRev = bgr }
       },
       syncColor: (d: any, hsv: [number, number, number], r: number) => { if (r > d.colorRev) { d.color = hsv; d.colorRev = r } },
       syncMeta: (d: any, profiles: ProfileEntry[], rotation: typeof cfg.rotation, schedule: typeof cfg.schedule, schemeOverride: SchemeOverride, activeProfile: string | null, r: number, history: typeof cfg.wallpaperHistory) => {
@@ -237,12 +240,8 @@ export function apply(ctx: Ctx): void {
   if (storeInstance !== null) bound = storeInstance.actions as BoundActions
   const syncBg = () => {
     rev++; bgRev++
-    bound?.syncBg(rWp(), rev, cfg.backgroundType, cfg.generatedBg, bgRev, cfg.regenerateOnReload)
+    bound?.syncBg(rWp(), rev, cfg.backgroundType, bgRev)
   }
-  // When a generated background finishes its first frame, its snapshot becomes
-  // the display/preview URL — re-sync the store so the preview follows.
-  const disposeSnapshot = onGeneratedSnapshot(syncBg)
-  ctx.effect(() => () => disposeSnapshot(), 'dsh-any-background: snapshot listener')
 
   /** Capture the first frame of the video now applied and finish its
    *  adaptation: the frame stands in for every still-image API (previews,
@@ -276,15 +275,15 @@ export function apply(ctx: Ctx): void {
     return snapP
   }
 
-  // ── Profiles / presets / scheme / rotation / schedule ────────────────────────
+  // ── Profiles / scheme / rotation / schedule ──────────────────────────────────
   let metaRev = 0
   const syncMetaNow = (): void => {
     metaRev++
     bound?.syncMeta(rProfiles(), rRotation(), rSchedule(), rSchemeOverride(), cfg.activeProfile, metaRev, rWallpaperHistory())
   }
 
-  /** Apply an appearance snapshot (profile or built-in preset) to the whole
-   *  interface: re-register the skin, re-emit tokens, persist. */
+  /** Apply an appearance snapshot (a saved profile) to the whole interface:
+   *  re-register the skin, re-emit tokens, persist. */
   const applyAppearanceLive = (ap: ProfileAppearance): void => {
     applyAppearance(ap)
     if (rHasColor()) {
@@ -338,12 +337,9 @@ export function apply(ctx: Ctx): void {
    *  two can never diverge (see the original comment on the action). */
   const applyServerWallpaper = (u: string | null, keepFraming = false): void => {
     cfg.backgroundType = 'image'
-    // Retain the upload in its own slot so type switches never lose it.
-    // The generated-background brightness verdict stops applying here.
+    // Retain the upload in its own slot so switching to a video never loses it.
     setBgDark(null)
     setWpImageUrl(u)
-    // Mirror the same rev'd URL so wpUrl and the display never diverge.
-    setWpUrl(rWpImage())
     // A fresh picture carries no crop, so the slot is cleared by default. A
     // RESTORE passes `keepFraming` because the caller has already put the
     // remembered crop into `cfg.bgState` — clearing it here is what silently
@@ -354,11 +350,23 @@ export function apply(ctx: Ctx): void {
       setWpVideoUrl(null, null)
       void persistVideo(null)
       persistWallpaper(null)
+      // Removal must tear the layer down AND persist in the same step, not lean
+      // on applyThemeColor's indirect repaint and skip the save. Without the
+      // explicit applyWp the cleared state only reached the preview (store url
+      // → null) while the wallpaper layer could outlive it — the "thumbnail
+      // gone, background still there" report. applyWp is the single full
+      // repaint: with both slots null it removes the image AND the video
+      // element. saveConfig persists backgroundType='image' + the cleared slots
+      // so a reload does not re-read the stale type and restore the old clip.
+      applyWp()
+      saveConfig()
+      syncBg()
+      return
     }
     // A fresh upload / URL / activation is a different picture: follow it
     // when the switch is on (removal leaves no picture to follow). Reuses
     // the button's extractor when on; the plain apply otherwise.
-    if (u !== null && wantsColorResync()) void extractBackgroundColor()
+    if (wantsColorResync()) void extractBackgroundColor()
     applyThemeColor()
     syncBg()
   }
@@ -429,7 +437,6 @@ export function apply(ctx: Ctx): void {
       // clip's frame, and the crop resets because the saved pick describes the
       // old background.
       cfg.backgroundType = 'video'
-      setWpUrl(null)
       cfg.videoBgState = { ...DEFAULT_CONFIG.bgState }
       // Clear the snapshot BEFORE the URL: `rWp()` returns it in video mode, and
       // until the new clip's frame is captured it would otherwise be the
@@ -455,7 +462,6 @@ export function apply(ctx: Ctx): void {
       cfg.backgroundType = 'image'
       setWpVideoUrl(null, null)
       setWpImageUrl(r.wallpaperUrl!)
-      setWpUrl(rWpImage())
       setBgState({ ...DEFAULT_CONFIG.bgState })
       // The video branch above already calls this; the image branch used not
       // to, and that is exactly why clicking an IMAGE in the pool did nothing
@@ -572,6 +578,11 @@ export function apply(ctx: Ctx): void {
   // advances a due rotation inside the read itself, so the restored wallpaper
   // is already the new pick and paints from the first apply — no old→new flash.
   void loadPersisted().then(async ({ rotated: serverRotated, firstRun }) => {
+    // The sheet mounts in `apply` before the config is read, so its first cut
+    // is always the theme-ON one. A config that was saved with the theme OFF
+    // has to cut it down here, on the first read — otherwise the settings
+    // dialog's layer tokens stay re-scoped to variables that never arrive.
+    setStaticStylesEnabled(rThemeEnabled())
     if (firstRun) {
       // Nothing was ever persisted on this machine (no theme-config.json).
       // Write the browser half's full default set straight away and re-read it
@@ -606,7 +617,6 @@ export function apply(ctx: Ctx): void {
       // before the branch restore so the fresh wallpaper is what gets applied.
       await maybeRotate()
     }
-    // Regenerate on reload if enabled, else reconstruct from saved params.
     if (cfg.backgroundType === 'video') {
       const v = rWpVideo()
       if (v) {
@@ -616,17 +626,8 @@ export function apply(ctx: Ctx): void {
       } else {
         // Stored video missing: fall back to the retained image slot.
         cfg.backgroundType = 'image'
-        setWpUrl(rWpImage())
         applyThemeColor()
       }
-    } else if (cfg.backgroundType !== 'image') {
-      if (cfg.regenerateOnReload) {
-        regenerateGeneratedBg()
-      } else if (cfg.generatedBg) {
-        updateGeneratedBg(cfg.generatedBg)
-      }
-      // Persist the normalized config so the seed and flag land on disk.
-      persistConfig()
     } else {
       // Saved pick wins; otherwise extract from the uploaded wallpaper.
       applyThemeColor()
@@ -724,7 +725,6 @@ export function apply(ctx: Ctx): void {
       cfg.videoKey = null
       settleVideoKey()
       cfg.backgroundType = 'video'
-      setWpUrl(null)
       cfg.videoBgState = { ...DEFAULT_CONFIG.bgState }
       setWpVideoUrl(localUrl, mime ?? blob.type ?? 'video/mp4')
       applyWp()
@@ -829,7 +829,6 @@ export function apply(ctx: Ctx): void {
           // Removing: clear the stored video and return to the image slot.
           setWpVideoUrl(null, null)
           cfg.backgroundType = 'image'
-          setWpUrl(rWpImage())
           void persistVideo(null)
           applyThemeColor()
           syncBg()
@@ -849,7 +848,6 @@ export function apply(ctx: Ctx): void {
         cfg.videoKey = null
         settleVideoKey()
         cfg.backgroundType = 'video'
-        setWpUrl(null)
         cfg.videoBgState = { ...DEFAULT_CONFIG.bgState }
         setWpVideoUrl(live, mime ?? null)
         applyWp()
@@ -859,35 +857,8 @@ export function apply(ctx: Ctx): void {
         captureAndApplyVideo(rWpVideo(), wantsColorResync())
         return { ok }
       },
-      setBgType: (type: BackgroundType) => {
-        setBackgroundType(type)
-        // Keep the uploaded wallpaper on disk so it can be restored when the
-        // user returns to the image type; it is only removed via setWpFromServer(null).
-        saveConfig()
-        syncBg()
-      },
-      setGeneratedBg: (params) => {
-        updateGeneratedBg(params)
-        saveConfig()
-        syncBg()
-      },
-      regenerateBg: () => {
-        regenerateGeneratedBg()
-        // Immediate (non-debounced) write so the new seed survives a refresh
-        // fired right after the click.
-        persistConfig()
-        syncBg()
-      },
-      setRegenerateOnReload: (v: boolean) => {
-        cfg.regenerateOnReload = v
-        // Immediate (non-debounced) write: a debounced save can be cut off by
-        // page unload, which would revert the toggle on the next refresh.
-        persistConfig()
-        syncBg()
-      },
       setOps: (ops: PartOpacities) => { cfg.opacities = ops; applyWp(); syncBg(); saveConfig() },
       setBlurs: (blurs: PartBlurs) => { cfg.blurs = blurs; applyWp(); syncBg(); saveConfig() },
-      setStrokes: (strokes: PartStrokes) => { cfg.strokes = strokes; applyStrokes(); saveConfig() },
       // Optimistic upload: render the picked file from a local blob URL at
       // once, stream the bytes to disk, then swap the @font-face to the
       // persisted slot. A rejected upload rolls the preview back to whatever
@@ -934,11 +905,36 @@ export function apply(ctx: Ctx): void {
         cfg.extractColorOnSwap = v
         persistConfig()
       },
+      // Master switch. OFF tears the theme down through the same full reset
+      // the plugin teardown uses (via applyWp's gate) and hands the host
+      // theme preference back to a stock skin; ON re-registers the saved
+      // color (if any) and repaints. Persisted at once, not debounced: the
+      // state must survive a reload fired right after the click, and the
+      // next boot reads it before anything paints.
+      setThemeEnabled: (v: boolean): void => {
+        cfg.themeEnabled = v
+        // The static sheet carries two rules that re-scope host layer tokens
+        // with NO fallback (the settings dialog and the trajectory view); with
+        // the variables torn down those resolve to nothing and the dialog goes
+        // transparent. So the sheet itself has to go when the theme does.
+        setStaticStylesEnabled(v)
+        if (!v) {
+          customDispose?.()
+          customDispose = null
+          const snap = ctx.theme.getTheme()
+          const fallback = snap.themes.find(t => t.id !== CUSTOM_ID)
+          if (fallback !== undefined && snap.preference === CUSTOM_ID) ctx.theme.setTheme(fallback.id)
+        } else if (rHasColor()) {
+          const [h, s, l] = rColor()
+          registerCustom(h, s, l)
+        }
+        applyWp()
+        persistConfig()
+        syncBg()
+      },
       // Download the whole theme as dsh-any-theme.json: the config plus the
       // wallpaper data URL only when it is an uploaded image, and the video
       // bytes copied in as a data URL when a video background is active.
-      // Generated backgrounds are reconstructed from the saved params on
-      // import, so their exports stay small.
       exportTheme: async () => {
         let videoPayload: string | null = null
         if (cfg.backgroundType === 'video') {
@@ -1022,8 +1018,7 @@ export function apply(ctx: Ctx): void {
       },
       // Import a theme JSON: apply the config to memory, then persist through
       // the same paths as manual edits — config → theme-config.json, wallpaper
-      // base64 → wallpaper.jpg (decoded on the node half). For generated
-      // backgrounds the image is reconstructed from params instead of persisted.
+      // base64 → wallpaper.jpg (decoded on the node half).
       importTheme: async (file: File): Promise<boolean> => {
         try {
           const data: unknown = JSON.parse(await file.text())
@@ -1059,26 +1054,14 @@ export function apply(ctx: Ctx): void {
               void persistVideo(null)
               cfg.backgroundType = 'image'
               setWpImageUrl(null)
-              setWpUrl(null)
               persistWallpaper(null)
               applyThemeColor()
             }
-          } else if (cfg.backgroundType === 'image') {
+          } else {
             const wallpaper = typeof d.wallpaper === 'string' && /^data:image\//.test(d.wallpaper) ? d.wallpaper : null
             setWpImageUrl(wallpaper)
-            setWpUrl(wallpaper)
             persistWallpaper(wallpaper)
             applyThemeColor()
-          } else {
-            setWpImageUrl(null)
-            setWpUrl(null)
-            persistWallpaper(null)
-            // Reconstruct the imported dynamic background from its saved params.
-            // Import means "restore what I exported", so the seed/params must be
-            // preserved exactly; only regenerate a fresh look when the user has
-            // that preference enabled — mirroring the boot-restore branch.
-            if (cfg.regenerateOnReload) regenerateGeneratedBg()
-            else if (cfg.generatedBg) updateGeneratedBg(cfg.generatedBg)
           }
           // v3 payloads carry the rotation pool's bytes: restore them under
           // their exported names so the imported metadata is live here. A v2
@@ -1138,12 +1121,12 @@ export function apply(ctx: Ctx): void {
         const entry = rProfiles().find(p => p.id === id)
         if (entry === undefined) return false
         // Order-insensitive, key-complete comparison of the SAME bundle the
-        // apply button writes. Nested arrays (`color`, `strokes`) are compared
-        // structurally -- a JSON round-trip is enough for these primitives and
-        // avoids a hand-written deep equal that would silently miss a new field.
+        // apply button writes. Nested values (`color`) are compared structurally
+        // -- a JSON round-trip is enough for these primitives and avoids a
+        // hand-written deep equal that would silently miss a new field.
         const now = currentAppearance()
         const shape = (a: ProfileAppearance): string => JSON.stringify([
-          a.color, a.opacities, a.blurs, a.strokes, a.settingsOpacity,
+          a.color, a.opacities, a.blurs, a.settingsOpacity,
           a.wallpaperOpacity, a.blur, a.chatTextOpacity, a.trajectoryOpacity,
           a.panelOpacity, a.producedOpacity, a.headerOpacity, a.headerBarOpacity,
         ])
@@ -1203,13 +1186,6 @@ export function apply(ctx: Ctx): void {
         syncMetaNow()
         return true
       },
-      applyPreset: (appearance: ProfileAppearance): void => {
-        applyAppearanceLive(appearance)
-        cfg.activeProfile = null
-        applyWp()
-        persistConfig()
-        syncMetaNow()
-      },
       setSchemeOverride: (v: SchemeOverride): void => {
         cfg.schemeOverride = v
         // Re-register the skin in every case: with a color the palette follows
@@ -1252,7 +1228,6 @@ export function apply(ctx: Ctx): void {
         if (r.videoUrl) {
           setBgDark(null)
           cfg.backgroundType = 'video'
-          setWpUrl(null)
           // The host restored this clip's committed crop and returned it; adopt
           // it BEFORE applying so the first paint is already framed. Resetting
           // to the default here is what made a remembered position vanish.
@@ -1377,7 +1352,6 @@ export function apply(ctx: Ctx): void {
         }
         setBgDark(null)
         cfg.backgroundType = 'video'
-        setWpUrl(null)
         cfg.videoBgState = { ...DEFAULT_CONFIG.bgState }
         setWpVideoUrl(VIDEO_SERVE_URL, r.mime)
         applyWp()
@@ -1424,10 +1398,31 @@ export function apply(ctx: Ctx): void {
   registerThemeSidebarTab(ctx, { face: buildFace, store: storeInstance })
   registerNativeSidebarTab(ctx, { face: buildFace, store: storeInstance })
 
-  // 6.5. Settings-nav icon: the harness derives the nav glyph from the section
-  // id (unknown ids fall back to the settings gear) with no plugin hook, so
-  // patch the mounted nav cell in place — find the cell whose label matches
-  // this section's nav text and swap its svg for the sun glyph.
+  // 6.5. Settings-nav icon. Two shapes, because the host gained a real hook for
+  // this at 0.3.0:
+  //   · `settings.section.icon` — the shell renders a section's glyph inside
+  //     its own icon cell, addressed by the section id, so the plugin declares
+  //     it and never touches host DOM. `slots.inject` runs the callback only
+  //     once that slot is DECLARED, so on older hosts this is a no-op rather
+  //     than a throw (registering into an undeclared slot throws).
+  //   · hosts without the slot — patch the mounted nav cell in place, as before.
+  // The `register` is guarded all the same: a declared slot can still refuse an
+  // entry (a duplicate id), and `inject` rethrows a callback failure
+  // synchronously — an unguarded throw here would abort the rest of `apply`,
+  // the deferred boot restore included.
+  ctx.slots.inject('settings.section.icon', () => {
+    try {
+      return ctx.slots.register({ name: 'settings.section.icon', id: 'dsh-any-background' }, SunIcon as any)
+    } catch {
+      return () => {}
+    }
+  })
+  // Fallback patch: find the cell whose label matches this section's nav text
+  // and swap its svg for the sun glyph. The label is NOT necessarily the cell's
+  // first span any more — from 0.3.0 the cell is
+  // `<span class=navIcon>{icon}</span><span class=navLabel>{label}</span>`, so
+  // `querySelector('span')` matched the icon span (empty text) and the patch
+  // silently stopped firing: the nav entry fell back to the settings gear.
   const navLabel = (): string => ctx.locale.bind(NS)('nav')
   const applyNavIcon = (): void => {
     // SETTINGS_PANEL_SEL rather than the ARIA shape: a confirm dialog is an
@@ -1439,22 +1434,24 @@ export function apply(ctx: Ctx): void {
     if (!nav) return
     const target = navLabel()
     for (const cell of Array.from(nav.querySelectorAll('button'))) {
-      const label = cell.querySelector('span')
-      if (label && label.textContent?.trim() === target) {
-        const svg = cell.querySelector('svg')
-        if (svg && svg.dataset.dshAnyIcon !== '1') {
-          const sun = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-          sun.setAttribute('width', '16')
-          sun.setAttribute('height', '16')
-          sun.setAttribute('viewBox', '0 0 16 16')
-          sun.setAttribute('fill', 'none')
-          sun.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
-          sun.dataset.dshAnyIcon = '1'
-          sun.innerHTML = SUN_PATHS
-          svg.replaceWith(sun)
-        }
-        return
+      // Any span, not the first: the icon span carries no text.
+      const labelled = Array.from(cell.querySelectorAll('span')).some(s => s.textContent?.trim() === target)
+      if (!labelled) continue
+      // The slot already rendered our glyph here (SunIcon carries the marker).
+      if (cell.querySelector('svg[data-dsh-any-icon]') !== null) return
+      const svg = cell.querySelector('svg')
+      if (svg && svg.dataset.dshAnyIcon !== '1') {
+        const sun = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+        sun.setAttribute('width', '16')
+        sun.setAttribute('height', '16')
+        sun.setAttribute('viewBox', '0 0 16 16')
+        sun.setAttribute('fill', 'none')
+        sun.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+        sun.dataset.dshAnyIcon = '1'
+        sun.innerHTML = SUN_PATHS
+        svg.replaceWith(sun)
       }
+      return
     }
   }
   let disposeNavWatch: (() => void) | null = null

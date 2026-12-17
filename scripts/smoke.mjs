@@ -13,7 +13,7 @@
  * v0.2.9, and the「标题栏」 keys in 0.3.7). Run with `npm test`.
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -31,9 +31,18 @@ const warnings = []
 const originalWarn = console.warn
 console.warn = (...args) => { warnings.push(args.join(' ')) }
 
+// The install anchor the host hands plugins (`profileContext.installAnchor`): the
+// running app's own manifest, whose `version` IS the release. The plugin reads it
+// through a nested `ctx.inject(['profileContext'], …)`, which is asynchronous, so
+// the scoped object has to carry it for hop 1 to answer at all.
+const anchorDir = join(home, 'fake-dsh-install')
+mkdirSync(anchorDir, { recursive: true })
+writeFileSync(join(anchorDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.2' }), 'utf8')
+const profileContext = { installAnchor: join(anchorDir, 'package.json') }
+
 const routes = new Map()
 const ctx = {
-  profileContext: {},
+  profileContext,
   inject: (_deps, cb) => cb({
     effect: (fn) => { fn() },
     connection: { requestRejection: () => undefined },
@@ -43,6 +52,7 @@ const ctx = {
         return () => routes.delete(route.path)
       },
     },
+    profileContext,
   }),
 }
 
@@ -53,6 +63,13 @@ plugin.apply(ctx)
 // envelope protocol; a plain HTTP relay is all the test needs.
 const prefix = routes.get(RPC_PATH)
 assert.ok(prefix !== undefined, 'plugin did not register its RPC prefix')
+// This context is the LEGACY admission shape (`connection.requestRejection`,
+// every route public — DSH up to 0.2.1-rc.3). The newer shape adds a per-route
+// `auth` field, which an older webserver never saw: handing it one anyway
+// would be a silent change to what these hosts are asked to register.
+for (const [path, route] of routes) {
+  assert.equal('auth' in route, false, `legacy shape: ${path} must not carry an auth field`)
+}
 
 // The plugin registers its RPC prefix AND separate exact routes (the binary
 // uploads). Dispatch by path so the upload routes are reachable here too.
@@ -87,15 +104,34 @@ const onDisk = () => JSON.parse(readFileSync(configFile, 'utf8'))
 try {
   // 1. A fresh home materializes defaults, including the「标题栏」keys.
   const first = await rpc('read', {})
+  // The verdict must come from the install anchor (hop 1), NOT from the throwaway
+  // `$DSH_HOME` basename, which is not a version. v0.5.2 … v0.6.8 handed the
+  // probe the anchor's PROMISE, which rejects anything that is not a string: on
+  // a plain `~/.dsh` home every host silently ran the `unknown` adapter, so the
+  // per-version folders never applied to anyone who installed that way.
+  assert.deepEqual(first.host, { version: '0.3.0-rc.2', channel: '0.2.1' },
+    'read: the host verdict comes from the install anchor')
   assert.equal(first.firstRun, true, 'first read should report firstRun')
   assert.equal(first.config.blurs.headerBar, 30, 'default blurs.headerBar')
   assert.equal(first.config.headerBarOpacity, 0.5, 'default headerBarOpacity')
-  assert.equal(first.config.strokes.headerBar.width, 0, 'default strokes.headerBar')
+  // The per-part text outline was removed in v0.6.9: the config must not carry
+  // the map at all (not even as an all-off default), or the next write would
+  // resurrect a key nothing reads.
+  assert.equal('strokes' in first.config, false, 'default config carries no strokes map')
   assert.equal(first.config.captionInk, 'auto', 'default captionInk')
   assert.equal(first.config.protectThirdParty, true, 'default protectThirdParty')
   // Off by default on purpose: through v0.4.2 a manual swap kept an already
   // picked color, and switching the default on would change that on upgrade.
   assert.equal(first.config.extractColorOnSwap, true, 'default extractColorOnSwap')
+  // The master switch: on by default, so an upgrade never hands a user their
+  // stock UI back unasked; only an explicit `false` turns the theme off.
+  assert.equal(first.config.themeEnabled, true, 'default themeEnabled')
+  await rpc('writeConfig', { config: { themeEnabled: false } })
+  assert.equal(onDisk().themeEnabled, false, 'themeEnabled: false persists')
+  assert.equal((await rpc('read', {})).config.themeEnabled, false, 'themeEnabled: reads back false')
+  await rpc('writeConfig', { config: { themeEnabled: 'no' } })
+  assert.equal(onDisk().themeEnabled, true, 'themeEnabled: a non-boolean falls back to on')
+  await rpc('writeConfig', { config: { themeEnabled: true } })
   // "Fill" (cover) is the default layout: it fills the viewport with no
   // letterboxing. The editor's framing applies to it too, so the default mode
   // must not be the one mode where 「编辑位置」 is unavailable.
@@ -156,6 +192,10 @@ try {
   assert.deepEqual(first.config.wallpaperHistory, [], 'default wallpaperHistory is empty')
 
   // 2. Values written through the RPC survive the sanitizer, on disk and on read.
+  //    The payload still carries a `strokes` map (and a profile that has one) the
+  //    way a pre-v0.6.9 client or an old saved profile would: the removed key must
+  //    be dropped silently — not persisted, not served, not reported as drift.
+  const beforeStrokes = warnings.length
   await rpc('writeConfig', {
     config: {
       blurs: { headerBar: 42, header: 44 },
@@ -164,7 +204,7 @@ try {
       captionInk: 'theme',
       protectThirdParty: false,
       extractColorOnSwap: true,
-      strokes: { headerBar: { width: 2, color: 'theme', customColor: '#123456' } },
+      strokes: { headerBar: { width: 2, color: 'theme', customColor: '#123456' } }, // legacy: removed in v0.6.9
       profiles: [{
         id: 'smoke-profile',
         name: 'Smoke',
@@ -173,17 +213,18 @@ try {
           blurs: { headerBar: 33, header: 22 },
           headerBarOpacity: 0.9,
           headerOpacity: 0.2,
-          strokes: { headerBar: { width: 1, color: 'gray', customColor: '#808080' } },
+          strokes: { headerBar: { width: 1, color: 'gray', customColor: '#808080' } }, // legacy
         },
       }],
     },
   })
+  const strokesDrift = warnings.slice(beforeStrokes).filter(w => w.includes('ignoring unknown config field'))
+  assert.deepEqual(strokesDrift, [], `strokes: the removed key must not read as drift: ${strokesDrift.join(' | ')}`)
 
   const disk = onDisk()
   assert.equal(disk.blurs.headerBar, 42, 'disk: blurs.headerBar')
   assert.equal(disk.headerBarOpacity, 0.77, 'disk: headerBarOpacity')
-  assert.equal(disk.strokes.headerBar.width, 2, 'disk: strokes.headerBar.width')
-  assert.equal(disk.strokes.headerBar.color, 'theme', 'disk: strokes.headerBar.color')
+  assert.equal('strokes' in disk, false, 'disk: a sent strokes map is dropped, not persisted')
   assert.equal(disk.blurs.header, 44, 'disk: existing blurs.header untouched')
   assert.equal(disk.headerOpacity, 0.33, 'disk: existing headerOpacity untouched')
   assert.equal(disk.captionInk, 'theme', 'disk: captionInk')
@@ -193,7 +234,7 @@ try {
   assert.equal(disk.profiles[0].config.blurs.headerBar, 33, 'disk: profile blurs.headerBar')
   assert.equal(disk.profiles[0].config.blurs.header, 22, 'disk: profile blurs.header')
   assert.equal(disk.profiles[0].config.headerBarOpacity, 0.9, 'disk: profile headerBarOpacity')
-  assert.equal(disk.profiles[0].config.strokes.headerBar.width, 1, 'disk: profile strokes.headerBar')
+  assert.equal('strokes' in disk.profiles[0].config, false, 'disk: a profile strokes map is dropped, not persisted')
 
   // 3. A reload reads the same values back (the reported symptom was a reversion
   //    to defaults here).
@@ -201,8 +242,9 @@ try {
   assert.equal(reloaded.firstRun, false, 'second read is not a first run')
   assert.equal(reloaded.config.blurs.headerBar, 42, 'read: blurs.headerBar')
   assert.equal(reloaded.config.headerBarOpacity, 0.77, 'read: headerBarOpacity')
-  assert.equal(reloaded.config.strokes.headerBar.width, 2, 'read: strokes.headerBar.width')
+  assert.equal('strokes' in reloaded.config, false, 'read: the removed strokes map is not served')
   assert.equal(reloaded.config.profiles[0].config.blurs.headerBar, 33, 'read: profile headerBar')
+  assert.equal('strokes' in reloaded.config.profiles[0].config, false, 'read: a profile strokes map is not served')
   assert.equal(reloaded.config.captionInk, 'theme', 'read: captionInk')
   assert.equal(reloaded.config.protectThirdParty, false, 'read: protectThirdParty')
   assert.equal(reloaded.config.extractColorOnSwap, true, 'read: extractColorOnSwap')
@@ -274,9 +316,9 @@ try {
     assert.equal(listed[0].file, 'h-1.jpg', 'historyList: newest entry first')
     assert.equal(listed[1].srcPath, '/Users/x/clip.mp4', 'historyList: video pointer included')
 
-    // The strip's cap (MAX_HISTORY_ITEMS) is 10. Feeding more than that must
-    // keep the newest 10 and drop the rest — a silent 6 would look like the
-    // list simply stopped growing.
+    // The strip is uncapped (v0.6.9): every distinct picture the user ever
+    // picked stays reachable. It used to keep the newest 10, and a tile
+    // falling off the end read as "it forgot my wallpaper".
     const many = Array.from({ length: 14 }, (_, i) => ({
       kind: 'image', thumb: '', file: `h-cap-${i}.jpg`, at: 100 - i,
     }))
@@ -284,9 +326,24 @@ try {
     cur2.wallpaperHistory = many
     writeFileSync(cfgPath, JSON.stringify(cur2, null, 2), 'utf8')
     const capped = (await rpc('read', {})).config.wallpaperHistory
-    assert.equal(capped.length, 10, 'history caps at 10 entries')
-    assert.equal(capped[0].file, 'h-cap-0.jpg', 'the cap keeps the newest entry')
-    assert.equal(capped[9].file, 'h-cap-9.jpg', 'the cap keeps exactly the newest 10')
+    assert.equal(capped.length, 14, 'history: all 14 distinct entries survive the read')
+    assert.equal(capped[0].file, 'h-cap-0.jpg', 'history: newest first')
+    assert.equal(capped[13].file, 'h-cap-13.jpg', 'history: the oldest entry is still there')
+    // Still de-duplicated on identity, which is the SOURCE path the user
+    // picked (`origin`), not the archived file name — entries with no origin
+    // (the web build) are deliberately never merged.
+    cur2.wallpaperHistory = [
+      ...many.map((m, i) => ({ ...m, origin: `/Users/x/cap-${i}.png` })),
+      { kind: 'image', thumb: '', file: 'h-cap-99.jpg', origin: '/Users/x/cap-3.png', at: 200 },
+    ]
+    writeFileSync(cfgPath, JSON.stringify(cur2, null, 2), 'utf8')
+    const deduped = (await rpc('read', {})).config.wallpaperHistory
+    assert.equal(deduped.length, 14, 'history: re-picking the same source does not grow the list')
+    // normalizeHistory keeps the on-disk order as written; moving a re-pick to
+    // the front is the recorders' job (touchHistory / recordImageHistory),
+    // which the activation cases above already cover. Here the duplicate was
+    // appended last, so the ORIGINAL entry is the one that survives, in place.
+    assert.equal(deduped[3].file, 'h-cap-3.jpg', 'history: the surviving duplicate keeps its place')
   }
 
   // 4c. The recent strip is ordered by LAST USE and de-duplicates on the source
@@ -563,6 +620,103 @@ try {
   assert.equal(deadActivate.ok, false, 'rotationSet: a video whose source disappeared reports failure')
   assert.equal(deadActivate.error, 'source missing', 'rotationSet: the failure names the missing source')
 
+  // 5b-3. The read-time advance, for a VIDEO pool item. This is the step the
+  //       page never sees coming: it happens inside `read`, so nothing on the
+  //       page flips the media type. It used to persist only the rotation
+  //       fields, which left `backgroundType` on the previous media — `read`
+  //       then reported BOTH slot URLs, the client kept painting the image, the
+  //       clip's bytes sat in the slot unused, and the step never entered the
+  //       recent strip either (v0.6.9).
+  {
+    const live = join(home, 'advance-live.mp4')
+    writeFileSync(live, Buffer.from('00000018667479706d703432', 'hex'))
+    const added = await rpc('rotationAddVideo', { srcPath: live, thumb: 'data:image/png;base64,AAAA', mime: 'video/mp4' })
+    assert.equal(added.ok, true, 'video advance: the pool takes a live clip')
+    const pool = onDisk().rotation
+    const idx = pool.items.findIndex(it => it.srcPath === live)
+    assert.ok(idx >= 0, 'video advance: the clip is in the pool')
+    // 'order' picks current+1, so park the cursor one step before the clip and
+    // make the cadence due.
+    await rpc('writeConfig', {
+      config: {
+        backgroundType: 'image',
+        rotation: {
+          ...pool, enabled: true, mode: 'order', interval: 'hourly',
+          current: (idx - 1 + pool.items.length) % pool.items.length,
+          lastRotate: '2020-01-01T00:00:00.000Z',
+        },
+      },
+    })
+    const advanced = await rpc('read', {})
+    assert.equal(advanced.rotated, true, 'video advance: a due pool reports rotated')
+    assert.equal(advanced.config.backgroundType, 'video', 'video advance: the foreground type moves with the pool item')
+    assert.equal(advanced.config.videoKey, live, 'video advance: the clip identity lands')
+    assert.equal(advanced.config.videoMime, 'video/mp4', 'video advance: the MIME lands')
+    assert.equal(advanced.videoUrl, '/dsh-any-background/video', 'video advance: the video slot is reported')
+    assert.equal(onDisk().rotation.current, idx, 'video advance: the cursor persisted')
+    assert.equal(onDisk().backgroundType, 'video', 'video advance: the type is on disk, not just in the answer')
+    const head = onDisk().wallpaperHistory[0]
+    assert.equal(head.kind, 'video', 'video advance: the step enters the recent strip as a video')
+    assert.equal(head.srcPath, live, 'video advance: recorded by pointer, not by copy')
+
+    // The mirror image: advancing onto an IMAGE item puts the type back and
+    // retires the clip, so the next `read` reports exactly one slot.
+    const now = onDisk().rotation
+    const imgIdx = now.items.findIndex(it => it.file !== undefined)
+    assert.ok(imgIdx >= 0, 'image advance: the pool still holds an image')
+    await rpc('writeConfig', {
+      config: {
+        rotation: {
+          ...now, mode: 'order', interval: 'hourly',
+          current: (imgIdx - 1 + now.items.length) % now.items.length,
+          lastRotate: '2020-01-01T00:00:00.000Z',
+        },
+      },
+    })
+    const back = await rpc('read', {})
+    assert.equal(back.rotated, true, 'image advance: a due pool reports rotated')
+    assert.equal(back.config.backgroundType, 'image', 'image advance: the type goes back to image')
+    assert.equal(back.videoUrl, null, 'image advance: the clip was retired with the slot')
+    assert.equal(back.wallpaperUrl, '/dsh-any-background/wallpaper', 'image advance: the image slot is the only one left')
+    assert.equal(onDisk().wallpaperHistory[0].kind, 'image', 'image advance: the step enters the recent strip as an image')
+    // Leave the cadence alone for the sections below.
+    await rpc('writeConfig', { config: { rotation: { ...onDisk().rotation, lastRotate: new Date().toISOString() } } })
+  }
+
+  // 5b-4. A config written before v0.6.9 may still name a removed procedural
+  //       background kind or carry the removed `strokes` map, and an old client
+  //       (or a saved profile) may still send the removed fields. Both halves must
+  //       agree on what that becomes:
+  //       `image` — those backgrounds had no bytes on disk, so the uploaded
+  //       picture is what the user is left with — and the removed keys must be
+  //       dropped silently rather than read as a half-declared key.
+  {
+    await rpc('writeConfig', { config: { backgroundType: 'mesh' } })
+    assert.equal(onDisk().backgroundType, 'image', 'migration: a removed background kind normalizes to image')
+    assert.equal((await rpc('read', {})).config.backgroundType, 'image', 'migration: read reports image too')
+    const cfgPath = join(home, '.dsh-any-background-data', 'theme-config.json')
+    const cur = JSON.parse(readFileSync(cfgPath, 'utf8'))
+    cur.generatedBg = { type: 'shader', preset: 'aurora', speed: 0.3, scale: 1, seed: 7 }
+    cur.regenerateOnReload = true
+    cur.backgroundType = 'shader'
+    cur.strokes = { headerBar: { width: 2, color: 'theme', customColor: '#123456' } }
+    writeFileSync(cfgPath, JSON.stringify(cur, null, 2), 'utf8')
+    const migrated = await rpc('read', {})
+    assert.equal(migrated.config.backgroundType, 'image', 'migration: a stale on-disk kind reads back as image')
+    assert.equal('generatedBg' in migrated.config, false, 'migration: the removed params are not served')
+    assert.equal('regenerateOnReload' in migrated.config, false, 'migration: the removed flag is not served')
+    assert.equal('strokes' in migrated.config, false, 'migration: a stale on-disk strokes map is not served')
+    // A write that still carries them (old client / profile) must not warn and
+    // must not persist them.
+    const before = warnings.length
+    await rpc('writeConfig', { config: { generatedBg: { type: 'pattern' }, regenerateOnReload: false, strokes: { chat: { width: 1, color: 'white', customColor: '#ffffff' } }, settingsOpacity: 0.4 } })
+    const driftNow = warnings.slice(before).filter(w => w.includes('ignoring unknown config field'))
+    assert.deepEqual(driftNow, [], `migration: removed keys must not read as drift: ${driftNow.join(' | ')}`)
+    assert.equal('generatedBg' in onDisk(), false, 'migration: the next write drops the removed params')
+    assert.equal('regenerateOnReload' in onDisk(), false, 'migration: the next write drops the removed flag')
+    assert.equal('strokes' in onDisk(), false, 'migration: the next write drops the removed strokes map')
+  }
+
   // 5c. The 'hourly' cadence survives the sanitizer; an unknown interval still
   //     collapses to 'daily'.
   await rpc('writeConfig', { config: { rotation: { enabled: true, mode: 'order', interval: 'hourly', current: 0, items: [], lastRotate: null } } })
@@ -675,6 +829,114 @@ try {
   //    exactly what the bug report captured.
   const drift = warnings.filter(w => w.includes('ignoring unknown config field'))
   assert.deepEqual(drift, [], `unexpected config drift warnings: ${drift.join(' | ')}`)
+
+  // 8. The NEW admission shape (DSH from 0.2.2-rc.2): `connection` no longer
+  //    has `requestRejection`, and every route carries its own `auth` policy
+  //    (default `required`). A host context without the legacy method must
+  //    still serve every route. This is the regression that made EVERY RPC
+  //    fail with HTTP 400 on an updated client — the theme came back empty and
+  //    looked like "all my wallpapers are gone", while the files were intact.
+  //    The guard is deliberately structural: the handler must not reach for the
+  //    removed method at all, so this context simply does not define it (a call
+  //    throws, the relay answers 400, and the envelope assertion below fails).
+  {
+    const routes2 = new Map()
+    const ctx2 = {
+      profileContext: {},
+      inject: (_deps, cb) => cb({
+        effect: (fn) => { fn() },
+        // No `requestRejection`; `admit` is what the new connection exposes.
+        connection: { admit: () => ({ peer: {} }) },
+        webServer: {
+          register: (route) => {
+            const key = `${route.kind} ${route.path}`
+            assert.equal(routes2.has(key), false, `new shape: duplicate route ${key}`)
+            routes2.set(key, route)
+            return () => routes2.delete(key)
+          },
+        },
+      }),
+    }
+    plugin.apply(ctx2)
+
+    const authOf = (kind, path) => routes2.get(`${kind} ${path}`)?.auth
+    assert.equal(authOf('prefix', RPC_PATH), 'required', 'new shape: the RPC channel is authenticated')
+    for (const path of ['/dsh-any-background/video', '/dsh-any-background/wallpaper', '/dsh-any-background/rotation/file', '/dsh-any-background/font']) {
+      assert.equal(authOf('prefix', path), 'anonymous', `new shape: ${path} stays credential-free for <img>/<video>`)
+    }
+    for (const path of ['/dsh-any-background/video/upload', '/dsh-any-background/wallpaper/upload', '/dsh-any-background/font/upload']) {
+      assert.equal(authOf('exact', path), 'required', `new shape: ${path} is authenticated`)
+    }
+
+    // Relay the way the host resolves routes: exact first, then the longest
+    // prefix. A wrong table (an upload swallowed by the RPC prefix, say) shows
+    // up here instead of only on a real host.
+    const resolve2 = (pathname) => {
+      const exact = routes2.get(`exact ${pathname}`)
+      if (exact !== undefined) return exact
+      let best
+      for (const [key, route] of routes2) {
+        const space = key.indexOf(' ')
+        if (key.slice(0, space) !== 'prefix') continue
+        const path = key.slice(space + 1)
+        if (pathname !== path && !pathname.startsWith(`${path}/`)) continue
+        if (best === undefined || path.length > best.path.length) best = route
+      }
+      return best
+    }
+    const server2 = createServer((req, res) => {
+      const route = resolve2((req.url ?? '/').split('?')[0])
+      if (route === undefined) { res.writeHead(404); res.end(); return }
+      // The host awaits the handler and answers 400 when it throws before any
+      // header went out — surface that as a readable failure, not a hang.
+      Promise.resolve(route.handler(req, res)).catch(err => {
+        if (res.headersSent) { res.destroy(); return }
+        res.writeHead(400)
+        res.end(String(err))
+      })
+    })
+    await new Promise(resolve => server2.listen(0, '127.0.0.1', resolve))
+    const port2 = server2.address().port
+    try {
+      const rpc2 = async (method, payload) => {
+        const endpoint = `${NS}/${method}`
+        const res = await fetch(`http://127.0.0.1:${port2}${RPC_PATH}/${endpoint}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'client-request', rpcId: 'smoke', method: endpoint, payload }),
+        })
+        const body = await res.json()
+        assert.equal(body.type, 'server-response', `new shape ${method}: envelope type`)
+        assert.equal(body.result.ok, true, `new shape ${method}: ${JSON.stringify(body.result.error)}`)
+        return body.result.value
+      }
+
+      const read2 = await rpc2('read', {})
+      assert.equal(read2.firstRun, false, 'new shape: read answers on a host without requestRejection')
+      assert.equal(Array.isArray(read2.config.wallpaperHistory), true, 'new shape: read carries the config')
+      await rpc2('writeConfig', { config: { chatTextOpacity: 0.42 } })
+      assert.equal(onDisk().chatTextOpacity, 0.42, 'new shape: a write still lands on disk')
+
+      // The binary routes keep working on this shape too: the upload is fenced
+      // by the route policy (not by the removed method) and the serve route
+      // answers a credential-free GET.
+      const png = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.from('new-shape-upload'),
+      ])
+      const up = await fetch(`http://127.0.0.1:${port2}${WALLPAPER_UPLOAD_ROUTE}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/png' },
+        body: png,
+      })
+      assert.equal(up.status, 200, 'new shape: the wallpaper upload route accepts a POST')
+      const served = await fetch(`http://127.0.0.1:${port2}/dsh-any-background/wallpaper`)
+      assert.equal(served.status, 200, 'new shape: the wallpaper serve route answers a bare GET')
+      assert.match(served.headers.get('content-type') ?? '', /^image\//, 'new shape: served as an image')
+    } finally {
+      await new Promise(resolve => server2.close(resolve))
+    }
+  }
 
   originalWarn('smoke: PASS — settings, profiles, rotation pool, and the upload fence round-trip through disk')
 } finally {

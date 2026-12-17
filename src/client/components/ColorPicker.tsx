@@ -96,7 +96,11 @@ export function ColorPicker({ url, t, onPick, onClose }: {
 
   return (
     <Portal>
-      <div className="dab-overlay">
+      {/* `data-window-drag-exclude`: from DSH 0.2.2-rc.1 macOS Desktop only keeps
+          interactive controls out of the window-drag region inside scopes the
+          host marks itself, so an overlay that covers the draggable header has
+          to declare its own visible box (see the note in Portal.tsx). */}
+      <div className="dab-overlay" data-window-drag-exclude>
         <div className="dab-overlay-title">{t('pickerTitle')}</div>
         <div className="dab-overlay-hint">{t('pickerHint')}</div>
         <div className="dab-modal-card" style={{

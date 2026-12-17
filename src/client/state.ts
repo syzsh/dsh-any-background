@@ -1,6 +1,6 @@
 import { TIME_INTERVALS } from '../shared/rotation'
 import type { RotationInterval } from '../shared/rotation'
-import type { BgState, ThemeConfig, PartOpacities, PartBlurs, PartStrokes, StrokeConfig, BgMode, ProfileEntry, RotationConfig, RotationItem, ScheduleConfig, SchemeOverride, ProfileAppearance, CaptionInkMode, HistoryEntry, VideoPref } from './types'
+import type { BgState, ThemeConfig, PartOpacities, PartBlurs, BgMode, ProfileEntry, RotationConfig, RotationItem, ScheduleConfig, SchemeOverride, ProfileAppearance, CaptionInkMode, HistoryEntry, VideoPref } from './types'
 import { DEFAULT_VIDEO_PREF } from './types'
 
 export const DEFAULT_CONFIG: ThemeConfig = {
@@ -16,19 +16,6 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   // Blur sliders are px-based (0–60), so 50% of their range is 30px — except the
   // bg pair above and below, which start untouched.
   blurs: { bg: 0, sidebar: 30, card: 30, settings: 30, chat: 30, trajectory: 30, input: 30, panel: 30, produced: 30, header: 30, headerBar: 30 },
-  strokes: {
-    bg: { width: 0, color: 'auto', customColor: '#808080' },
-    sidebar: { width: 0, color: 'auto', customColor: '#808080' },
-    card: { width: 0, color: 'auto', customColor: '#808080' },
-    settings: { width: 0, color: 'auto', customColor: '#808080' },
-    chat: { width: 0, color: 'auto', customColor: '#808080' },
-    trajectory: { width: 0, color: 'auto', customColor: '#808080' },
-    input: { width: 0, color: 'auto', customColor: '#808080' },
-    panel: { width: 0, color: 'auto', customColor: '#808080' },
-    produced: { width: 0, color: 'auto', customColor: '#808080' },
-    header: { width: 0, color: 'auto', customColor: '#808080' },
-    headerBar: { width: 0, color: 'auto', customColor: '#808080' },
-  },
   settingsOpacity: 0.5,
   // 100% = the background picture untouched. Deliberately NOT part of the
   // 50% default batch: halving the wallpaper's own alpha would wash out a
@@ -47,8 +34,6 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   videoKey: null,
   fontMime: null,
   fontEnabled: true,
-  generatedBg: null,
-  regenerateOnReload: false,
   chatTextOpacity: 0.5,
   // 100% = untouched host surface; these all default to mid-scale too.
   trajectoryOpacity: 0.5,
@@ -59,6 +44,7 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   captionInk: 'auto',
   protectThirdParty: true,
   extractColorOnSwap: true,
+  themeEnabled: true,
   wallpaperHistory: [],
   profiles: [],
   rotation: { enabled: false, mode: 'shuffle', interval: 'daily', current: 0, items: [], lastRotate: null },
@@ -79,18 +65,14 @@ export function adoptCaptionInk (v: unknown): CaptionInkMode {
 
 // In-memory mirror of the file-backed store; the UI reads and mutates this,
 // and it is synced to disk via the RPC layer.
-export let cfg: ThemeConfig = { ...DEFAULT_CONFIG, opacities: { ...DEFAULT_CONFIG.opacities }, blurs: { ...DEFAULT_CONFIG.blurs }, strokes: structuredClone(DEFAULT_CONFIG.strokes), bgState: { ...DEFAULT_CONFIG.bgState }, videoBgState: { ...DEFAULT_CONFIG.videoBgState } }
+export let cfg: ThemeConfig = { ...DEFAULT_CONFIG, opacities: { ...DEFAULT_CONFIG.opacities }, blurs: { ...DEFAULT_CONFIG.blurs }, bgState: { ...DEFAULT_CONFIG.bgState }, videoBgState: { ...DEFAULT_CONFIG.videoBgState } }
 export let wpImageUrl: string | null = null
-// Retained across background-type switches so coming back to image/video
-// restores the original upload.
-export let wpUrl: string | null = null
 export let wpVideoUrl: string | null = null
 /** Captured video frame standing in for previews/color extraction (still-image APIs). */
 export let wpVideoSnapshot: string | null = null
 /** Local blob URL backing an in-session video; revoked when replaced or cleared. */
 let wpVideoObjectUrl: string | null = null
 
-export function setWpUrl(url: string | null): void { wpUrl = url }
 // The serve URL is stable across in-place replacements (upload / URL download /
 // rotation), so every swap needs a query-string cache-buster or the URL-keyed
 // caches — the layer re-set guard, loadImage decode cache, brightness verdict,
@@ -139,8 +121,8 @@ export function disposeVideoObjectUrl(): void {
 }
 export function setBgState(s: BgState): void { cfg.bgState = s }
 
-// Brightness verdict of the active generated background, analyzed once per
-// switch from a captured frame. null = fall back to the picked color's lightness.
+// Brightness verdict of the active background, analyzed once per switch from a
+// decoded frame. null = fall back to the picked color's lightness.
 export let bgDark: boolean | null = null
 export function setBgDark(v: boolean | null): void { bgDark = v }
 export function rBgDark(): boolean | null { return bgDark }
@@ -152,11 +134,10 @@ export function rWpVideo(): string | null { return wpVideoUrl }
 export function rBgMode(): BgMode { return cfg.bgMode ?? DEFAULT_CONFIG.bgMode }
 export function rChatTextOpacity(): number { return clamp01(cfg.chatTextOpacity, DEFAULT_CONFIG.chatTextOpacity) }
 export function rTrajectoryOpacity(): number { return clamp01(cfg.trajectoryOpacity, DEFAULT_CONFIG.trajectoryOpacity) }
-/** Display URL: the uploaded image/video snapshot per active type, else the generated snapshot. */
+/** Display URL: the uploaded image, or the captured video frame while a clip plays. */
 export function rWp(): string | null {
-  if (cfg.backgroundType === 'image') return wpImageUrl
   if (cfg.backgroundType === 'video') return wpVideoSnapshot
-  return wpUrl
+  return wpImageUrl
 }
 export function rOps(): PartOpacities {
   const o = cfg.opacities ?? {}
@@ -176,31 +157,6 @@ export function rBlurs(): PartBlurs {
   return out
 }
 
-const STROKE_GROUPS = ['bg', 'sidebar', 'card', 'settings', 'chat', 'trajectory', 'input', 'panel', 'produced', 'header', 'headerBar'] as const
-const STROKE_COLOR_KEYS = ['auto', 'gray', 'black', 'white', 'theme', 'custom'] as const
-const HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/
-const DEFAULT_STROKE: StrokeConfig = { width: 0, color: 'auto', customColor: '#808080' }
-
-function adoptStroke(raw: unknown): StrokeConfig {
-  const s = (raw ?? {}) as Partial<StrokeConfig>
-  return {
-    width: typeof s.width === 'number' && isFinite(s.width) ? Math.min(4, Math.max(0, s.width)) : DEFAULT_STROKE.width,
-    color: STROKE_COLOR_KEYS.includes(s.color as StrokeConfig['color']) ? s.color as StrokeConfig['color'] : DEFAULT_STROKE.color,
-    customColor: typeof s.customColor === 'string' && HEX_RE.test(s.customColor) ? s.customColor : DEFAULT_STROKE.customColor,
-  }
-}
-
-/** Move a possibly-partial strokes map into the full shape the UI reads. */
-function strokesFrom(raw: unknown): PartStrokes {
-  const s = (raw ?? {}) as Partial<PartStrokes>
-  const out = {} as PartStrokes
-  for (const k of STROKE_GROUPS) out[k] = adoptStroke(s[k])
-  return out
-}
-
-export function rStrokes(): PartStrokes {
-  return strokesFrom(cfg.strokes)
-}
 export function rWop(): number { return clamp01(cfg.wallpaperOpacity, DEFAULT_CONFIG.wallpaperOpacity) }
 export function rBl(): number {
   return typeof cfg.blur === 'number' ? Math.min(60, Math.max(0, cfg.blur)) : DEFAULT_CONFIG.blur
@@ -219,6 +175,12 @@ export function rProtectThirdParty(): boolean {
 /** Whether a wallpaper swap re-extracts the theme color — see `ThemeConfig`. */
 export function rExtractColorOnSwap(): boolean {
   return typeof cfg.extractColorOnSwap === 'boolean' ? cfg.extractColorOnSwap : DEFAULT_CONFIG.extractColorOnSwap
+}
+/** The master switch. Only an explicit `false` disables the theme: anything
+ *  else (missing on an older config, a wrong type) keeps it on, so an upgrade
+ *  never hands a user their stock UI back unasked. */
+export function rThemeEnabled(): boolean {
+  return typeof cfg.themeEnabled === 'boolean' ? cfg.themeEnabled : DEFAULT_CONFIG.themeEnabled
 }
 export function rBgState(): BgState { return cfg.bgState }
 export function rVideoBgState(): BgState { return cfg.videoBgState }
@@ -334,6 +296,39 @@ export function rRotation(): RotationConfig {
     ? { ...DEFAULT_CONFIG.rotation, ...r, items: Array.isArray(r.items) ? r.items : [] }
     : { ...DEFAULT_CONFIG.rotation, items: [] }
 }
+// ── Shared rotation-operation guard ──────────────────────────────────────────
+// 「立即切换」 lives in the section header while the pool strip lives on the
+// background page, but both drive the SAME server-side cursor and the SAME
+// `cfg.rotation.current`. They must stay mutually exclusive: two interleaved
+// activations could leave `current` naming one item while the wallpaper layer
+// paints another. The guard used to be a ref inside BackgroundPage, back when
+// every rotation control lived there; with the button moved up it becomes a
+// module-level lock both components subscribe to. Synchronous check-then-set
+// (not the rendered `disabled` flag) is what stops a fast double click from
+// re-entering before React re-renders — the same lesson rotLockRef recorded.
+let rotationOpBusy = false
+const rotationOpSubs = new Set<(busy: boolean) => void>()
+export function rRotationOpBusy(): boolean { return rotationOpBusy }
+/** Subscribe to the busy flag; returns the unsubscribe (teardown-required,
+ *  §2-O). The setter is called synchronously on every flip. */
+export function subscribeRotationOp(fn: (busy: boolean) => void): () => void {
+  rotationOpSubs.add(fn)
+  return () => { rotationOpSubs.delete(fn) }
+}
+/** Run one rotation operation under the shared lock. A click that lands while
+ *  another operation is in flight is dropped (returns undefined) rather than
+ *  queued — same behaviour the old `if (!rotLockRef.current)` guards had. */
+export async function runRotationOp<T>(fn: () => Promise<T>): Promise<T | undefined> {
+  if (rotationOpBusy) return undefined
+  rotationOpBusy = true
+  rotationOpSubs.forEach(f => f(true))
+  try {
+    return await fn()
+  } finally {
+    rotationOpBusy = false
+    rotationOpSubs.forEach(f => f(false))
+  }
+}
 export function rSchedule(): ScheduleConfig {
   return cfg.schedule && typeof cfg.schedule === 'object' ? { ...DEFAULT_CONFIG.schedule, ...cfg.schedule } : { ...DEFAULT_CONFIG.schedule }
 }
@@ -382,13 +377,12 @@ export function rColorScheme(): 'light' | 'dark' {
   return rHasColor() && rColor()[2] < 0.55 ? 'dark' : 'light'
 }
 
-/** Snapshot of the appearance fields a profile/preset restores. */
+/** Snapshot of the appearance fields a saved profile restores. */
 export function currentAppearance(): ProfileAppearance {
   return {
     color: cfg.color,
     opacities: { ...rOps() },
     blurs: { ...rBlurs() },
-    strokes: rStrokes(),
     settingsOpacity: rSop(),
     wallpaperOpacity: rWop(),
     blur: rBl(),
@@ -406,7 +400,6 @@ export function applyAppearance(ap: ProfileAppearance): void {
   cfg.color = Array.isArray(ap.color) && ap.color.length === 3 ? [...ap.color] as [number, number, number] : null
   cfg.opacities = { ...DEFAULT_CONFIG.opacities, ...(ap.opacities ?? {}) }
   cfg.blurs = { ...DEFAULT_CONFIG.blurs, ...(ap.blurs ?? {}) }
-  cfg.strokes = strokesFrom(ap.strokes)
   cfg.settingsOpacity = clamp01(ap.settingsOpacity, DEFAULT_CONFIG.settingsOpacity)
   cfg.wallpaperOpacity = clamp01(ap.wallpaperOpacity, DEFAULT_CONFIG.wallpaperOpacity)
   cfg.blur = typeof ap.blur === 'number' ? Math.min(60, Math.max(0, ap.blur)) : DEFAULT_CONFIG.blur
@@ -419,8 +412,6 @@ export function applyAppearance(ap: ProfileAppearance): void {
 }
 
 const num = (n: unknown, def: number): number => typeof n === 'number' ? n : def
-const cl = (n: unknown, lo: number, hi: number, def: number): number =>
-  typeof n === 'number' ? Math.min(hi, Math.max(lo, n)) : def
 
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
@@ -440,7 +431,6 @@ function adoptProfiles(raw: unknown): ProfileEntry[] {
         color: Array.isArray(ac.color) && ac.color.length === 3 ? [...ac.color] as [number, number, number] : null,
         opacities: { ...DEFAULT_CONFIG.opacities, ...(ac.opacities ?? {}) },
         blurs: { ...DEFAULT_CONFIG.blurs, ...(ac.blurs ?? {}) },
-        strokes: strokesFrom(ac.strokes),
         settingsOpacity: clamp01(ac.settingsOpacity, DEFAULT_CONFIG.settingsOpacity),
         wallpaperOpacity: clamp01(ac.wallpaperOpacity, DEFAULT_CONFIG.wallpaperOpacity),
         blur: num(ac.blur, DEFAULT_CONFIG.blur),
@@ -556,14 +546,13 @@ export function adoptConfig(raw: unknown): void {
   for (const k of ['bg', 'sidebar', 'card', 'settings', 'chat', 'trajectory', 'input', 'panel', 'produced', 'header', 'headerBar'] as const) {
     blurs[k] = num(bl[k], DEFAULT_CONFIG.blurs[k])
   }
-  const bgType = ['video', 'mesh', 'shader', 'pattern'].includes(c.backgroundType as string)
-    ? (c.backgroundType as ThemeConfig['backgroundType'])
-    : DEFAULT_CONFIG.backgroundType
+  // Only the two media remain. A config still naming a removed procedural kind
+  // (`mesh` / `shader` / `pattern`) reads back as `image`: those backgrounds had
+  // no bytes on disk, so the uploaded picture is what the user is left with.
+  // Spelled out rather than left to "unknown → default" so the migration is a
+  // decision and not a coincidence (the host's `normalizeConfig` says the same).
+  const bgType: ThemeConfig['backgroundType'] = c.backgroundType === 'video' ? 'video' : 'image'
   const bgMode = (['fill', 'fit', 'stretch', 'center', 'tile'] as BgMode[]).includes(c.bgMode as BgMode) ? (c.bgMode as BgMode) : DEFAULT_CONFIG.bgMode
-  const gen = c.generatedBg && typeof c.generatedBg === 'object'
-    ? (c.generatedBg as { type?: string })
-    : null
-  const generatedBg = gen && gen.type === bgType ? (c.generatedBg as ThemeConfig['generatedBg']) : null
 
   cfg = {
     color,
@@ -574,7 +563,6 @@ export function adoptConfig(raw: unknown): void {
       input: num(ops.input, DEFAULT_CONFIG.opacities.input),
     },
     blurs,
-    strokes: strokesFrom(c.strokes),
     settingsOpacity: num(c.settingsOpacity, DEFAULT_CONFIG.settingsOpacity),
     wallpaperOpacity: num(c.wallpaperOpacity, DEFAULT_CONFIG.wallpaperOpacity),
     blur: num(c.blur, DEFAULT_CONFIG.blur),
@@ -590,8 +578,6 @@ export function adoptConfig(raw: unknown): void {
     videoKey: typeof c.videoKey === 'string' && c.videoKey.startsWith('/') ? c.videoKey : null,
     fontMime: typeof c.fontMime === 'string' ? c.fontMime : null,
     fontEnabled: typeof c.fontEnabled === 'boolean' ? c.fontEnabled : DEFAULT_CONFIG.fontEnabled,
-    generatedBg: generatedBg ? normalizeGeneratedBg(generatedBg) : null,
-    regenerateOnReload: typeof c.regenerateOnReload === 'boolean' ? c.regenerateOnReload : DEFAULT_CONFIG.regenerateOnReload,
     chatTextOpacity: clamp01(c.chatTextOpacity, DEFAULT_CONFIG.chatTextOpacity),
     trajectoryOpacity: clamp01(c.trajectoryOpacity, DEFAULT_CONFIG.trajectoryOpacity),
     panelOpacity: clamp01(c.panelOpacity, DEFAULT_CONFIG.panelOpacity),
@@ -601,39 +587,12 @@ export function adoptConfig(raw: unknown): void {
     captionInk: adoptCaptionInk(c.captionInk),
     protectThirdParty: typeof c.protectThirdParty === 'boolean' ? c.protectThirdParty : DEFAULT_CONFIG.protectThirdParty,
     extractColorOnSwap: typeof c.extractColorOnSwap === 'boolean' ? c.extractColorOnSwap : DEFAULT_CONFIG.extractColorOnSwap,
+    themeEnabled: typeof c.themeEnabled === 'boolean' ? c.themeEnabled : DEFAULT_CONFIG.themeEnabled,
     wallpaperHistory: Array.isArray(c.wallpaperHistory) ? c.wallpaperHistory : DEFAULT_CONFIG.wallpaperHistory,
     profiles: adoptProfiles(c.profiles),
     rotation: adoptRotation(c.rotation),
     schedule: adoptSchedule(c.schedule),
     schemeOverride: c.schemeOverride === 'light' || c.schemeOverride === 'dark' ? c.schemeOverride : 'auto',
     activeProfile: typeof c.activeProfile === 'string' ? c.activeProfile : null,
-  }
-}
-
-function normalizeGeneratedBg(p: ThemeConfig['generatedBg']): ThemeConfig['generatedBg'] {
-  if (!p) return null
-  if (p.type === 'mesh') {
-    return {
-      type: 'mesh',
-      seed: num(p.seed, 0),
-      scale: cl(p.scale, 0.3, 3, 1),
-      intensity: cl(p.intensity, 0, 1, 0.6),
-    }
-  }
-  if (p.type === 'shader') {
-    return {
-      type: 'shader',
-      preset: ['aurora', 'nebula', 'noise', 'starfield'].includes(p.preset) ? p.preset : 'aurora',
-      speed: cl(p.speed, 0, 2, 0.3),
-      scale: cl(p.scale, 0.3, 3, 1),
-      seed: typeof p.seed === 'number' ? Math.floor(p.seed) : 0,
-    }
-  }
-  return {
-    type: 'pattern',
-    preset: ['dots', 'waves', 'poly', 'rain', 'contour', 'meta'].includes(p.preset) ? p.preset : 'dots',
-    density: cl(p.density, 0, 1, 0.5),
-    scale: cl(p.scale, 0.3, 3, 1),
-    seed: typeof p.seed === 'number' ? Math.floor(p.seed) : 0,
   }
 }

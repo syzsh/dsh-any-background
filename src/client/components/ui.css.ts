@@ -28,10 +28,18 @@ export const UI_CSS = `
 /* ── shell: nav rail + page body ─────────────────────────────────────────── */
 .dab-shell{display:grid;grid-template-columns:158px minmax(0,1fr);gap:26px;align-items:start;padding-bottom:8px;width:100%;max-width:980px;margin:0 auto}
 .dab-nav{position:sticky;top:0;display:flex;flex-direction:column;gap:18px}
-.dab-brand{display:flex;align-items:center;gap:10px;padding:2px 6px}
-.dab-brand-tile{width:30px;height:30px;flex:none;border-radius:9px;display:grid;place-items:center;color:var(--dsw-alias-brand-text);background:var(--dsw-alias-brand-primary);box-shadow:0 4px 14px -4px var(--dsw-alias-brand-primary)}
-.dab-brand-name{font-size:13px;font-weight:650;letter-spacing:.01em;line-height:1.25}
-.dab-brand-tag{font-size:9px;letter-spacing:.16em;font-weight:600;color:var(--dsw-alias-label-quaternary,var(--dsw-alias-label-tertiary));text-transform:uppercase}
+/* The tab row's right-hand controls: 「立即切换」 then the 「启用主题」 pair,
+ * left to right. On the HORIZONTAL tab row (a narrow settings dialog, the
+ * sidebar surface) they sit right of the scrolling tabs — ONE row, no extra
+ * line above. On the wide VERTICAL rail the ≥621px query lifts them above the
+ * tabs (order:-1), the master switch's old spot. Shrinks and wraps rather than
+ * overflowing a very narrow panel. */
+.dab-nav-ctl{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:10px;flex:0 1 auto;min-width:0}
+/* Sized to sit beside the 24px toggle, not the page's 34px action buttons. */
+.dab-nav-ctl .dab-btn{height:30px;padding:0 12px;font-size:12px}
+/* The master switch group: label + toggle, content-sized. */
+.dab-master{display:flex;align-items:center;gap:10px;flex:none}
+.dab-master-txt{font-size:12.5px;font-weight:650;color:var(--dsw-alias-label-primary);white-space:nowrap}
 .dab-nav-list{position:relative;display:flex;flex-direction:column;gap:${NAV_GAP}px}
 .dab-nav-ind{position:absolute;left:0;right:0;top:0;height:${NAV_ITEM_H}px;border-radius:11px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l2);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 13%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 25%,transparent);transition:transform .38s cubic-bezier(.22,1,.36,1)}
 .dab-nav-item{position:relative;z-index:1;display:flex;align-items:center;gap:10px;height:${NAV_ITEM_H}px;padding:0 12px;border:0;background:none;border-radius:11px;color:var(--dsw-alias-label-tertiary);font-size:13px;cursor:pointer;text-align:left;transition:color .22s ease}
@@ -155,6 +163,7 @@ export const UI_CSS = `
 .dab-inline-control:has(>.dab-chip){gap:8px}
 .dab-slider-block + .dab-slider-block{margin-top:13px}
 .dab-slider-label{font-size:12px;font-weight:550;color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary))}
+.dab-slider-line{display:flex;align-items:center;gap:10px}
 .dab-slider-val{font-family:var(--dab-mono);font-size:11px;color:var(--dsw-alias-label-tertiary);min-width:44px;text-align:right}
 .dab-slider{-webkit-appearance:none;appearance:none;flex:1;min-width:0;height:4px;border-radius:99px;outline:none;cursor:pointer;margin:5px 0;background:linear-gradient(to right,var(--dsw-alias-brand-primary) calc(var(--pct,50) * 1%),var(--dsw-alias-border-l2) calc(var(--pct,50) * 1%));transition:height .15s ease}
 .dab-slider:hover{height:5px}
@@ -163,12 +172,61 @@ export const UI_CSS = `
 .dab-slider:active::-webkit-slider-thumb{transform:scale(1.34)}
 .dab-slider::-moz-range-thumb{width:13px;height:13px;border-radius:50%;background:var(--dsw-alias-button-elevated-fill,#fff);border:2px solid var(--dsw-alias-brand-primary)}
 
-/* ── interface part cards ────────────────────────────────────────────────── */
-.dab-grid-parts{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr));gap:13px}
-.dab-part-head{display:flex;align-items:center;gap:11px;margin-bottom:14px}
+/* ── interface regions table ─────────────────────────────────────────────── */
+/* One card, one row per region: region | opacity | blur. Rebuilt on REAL row
+   boxes. The previous version made every row display:contents inside one
+   shared grid: a row had no box of its own, so the hover band and the
+   separator had to be painted cell-by-cell onto a phantom fourth cell
+   (::after), and the tracks needed hand-tuned minmax floors to stop
+   collapsing inside padded ancestors. All of that is gone:
+   · the table is a plain vertical stack; every row is ONE grid box sharing
+     the SAME template (a fixed region column + two equal flexible slider
+     columns), so the columns line up down every row by construction;
+   · hover is the row's own background with one radius — no phantom cells,
+     no :where() specificity tricks, no per-cell borders to keep in sync;
+   · the slider columns stretch with the card, so a wide dialog no longer
+     leaves a dead strip on the right;
+   · the value rides BESIDE its track while there is room, and above it only
+     in a narrow panel (the container queries below).
+   The region column is FIXED (--dab-iface-region), not max-content: per-row
+   max-content would size each row to its own label and drift the columns
+   apart — the very thing display:contents used to prevent. Long labels
+   ellipsize and carry a title tooltip instead. */
+.dab-iface-table{display:flex;flex-direction:column;container-type:inline-size}
+.dab-iface-row{display:grid;grid-template-columns:minmax(0,var(--dab-iface-region,190px)) minmax(0,1fr) minmax(0,1fr);column-gap:var(--dab-iface-gap,20px);align-items:center;padding:9px 12px;border-radius:12px;animation:dab-cell-in .3s ease both;animation-delay:calc(var(--i,0) * 28ms);transition:background-color .18s ease}
+.dab-iface-row:hover{background:color-mix(in srgb,var(--dsw-alias-label-primary) 4%,transparent)}
+/* Header: the same template, so its labels sit exactly over their columns; a
+   hairline underneath anchors the table. Two classes beat the narrow tweaks'
+   one, so the container queries below can never re-pad or re-band it. */
+.dab-iface-row.dab-iface-head{padding-top:2px;padding-bottom:9px;margin-bottom:4px;border-bottom:1px solid var(--dsw-alias-border-l2);border-radius:0;font-size:11.5px;font-weight:600;color:var(--dsw-alias-label-tertiary);animation:none}
+.dab-iface-row.dab-iface-head:hover{background:none}
+.dab-iface-region{display:flex;align-items:center;gap:9px;min-width:0}
+.dab-iface-ico{width:24px;height:24px;flex:none;border-radius:8px;display:grid;place-items:center;color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent)}
+.dab-iface-name{min-width:0;font-size:13px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dab-iface-cell{min-width:0}
+/* 「标题条带文字」: the table's one non-slider control, kept out of the rows so
+   they stay aligned. */
+.dab-iface-foot{margin-top:6px;padding:12px 12px 2px;border-top:1px solid var(--dsw-alias-border-l2)}
+/* Narrow panels (a default-width right sidebar, a phone): the region column
+   tightens, the icon goes, and the value moves above its track so the track
+   keeps the cell's whole width. The variables are restated on the ROWS, not
+   on the table: the table is the query container itself, and an element
+   cannot style itself from its own @container rule. */
+@container (max-width:560px){
+  .dab-iface-row{--dab-iface-region:118px;--dab-iface-gap:12px;padding:8px}
+  .dab-iface-ico{display:none}
+  .dab-iface-name{font-size:12px}
+  .dab-iface-cell .dab-slider-line{flex-direction:column-reverse;align-items:stretch;gap:0}
+  .dab-iface-cell .dab-slider{flex:none;width:100%}
+  .dab-iface-cell .dab-slider-val{min-width:0}
+}
+/* Very tight panel: give the tracks what the region column can spare. */
+@container (max-width:380px){
+  .dab-iface-row{--dab-iface-region:96px;--dab-iface-gap:8px;padding:8px 4px}
+}
+/* Icon + name beside a title, as the font and third-party cards use them. */
 .dab-part-ico{width:32px;height:32px;flex:none;border-radius:10px;display:grid;place-items:center;color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent)}
 .dab-part-name{font-size:13.5px;font-weight:600}
-.dab-part-badge{margin-left:auto;font-family:var(--dab-mono);font-size:11px;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-2);border-radius:99px;padding:3px 9px}
 
 /* ── segmented control ───────────────────────────────────────────────────── */
 .dab-seg{position:relative;display:inline-flex;padding:3px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l2);border-radius:11px}
@@ -210,73 +268,20 @@ export const UI_CSS = `
 .dab-font-name{font-family:var(--dab-mono);font-size:13.5px;color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary));background:var(--dsw-alias-bg-layer-2);border-radius:99px;padding:5px 11px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dab-font-name.is-empty{color:var(--dsw-alias-label-tertiary)}
 .dab-font-actions{display:flex;align-items:center;gap:8px;margin-left:auto}
-/* The font card's labels read one step larger than the rest of the panel —
-   they carry most of the explanation on this page. Scoped to the card so the
-   same .dab-hint / .dab-btn elsewhere keep their size. */
-.dab-font-actions .dab-btn{font-size:14.5px}
-.dab-font-card .dab-hint{font-size:13.5px}
-
-/* ── text-stroke color dots ──────────────────────────────────────────────── */
-.dab-stroke-dots{display:flex;align-items:center;gap:9px;margin-top:14px}
-.dab-stroke-dot-wrap{position:relative;width:18px;height:18px;flex:none}
-.dab-stroke-dot{width:18px;height:18px;padding:0;border-radius:50%;border:1.5px solid var(--dsw-alias-border-l2);background-clip:padding-box;cursor:pointer;transition:transform .18s cubic-bezier(.34,1.56,.64,1),box-shadow .18s ease}
-.dab-stroke-dot:hover{transform:scale(1.16)}
-/* 'auto' has no fixed value — half light / half dark reads as "derived". */
-.dab-stroke-dot-auto{background:conic-gradient(from -90deg,#fff 0 50%,#000 50% 100%)}
-.dab-stroke-dot.is-active{box-shadow:0 0 0 2px var(--dsw-alias-bg-layer-1),0 0 0 3.5px var(--dsw-alias-brand-primary);border-color:transparent}
-/* The native color picker sits invisible on top of the custom swatch. */
-.dab-stroke-dot-input{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;border-radius:50%;background:none;opacity:0;cursor:pointer}
+/* The card sits on the interface page next to the third-party row, so its
+   button and hint sizes are the page's own — no card-specific type scale. */
 
 /* ── background preview hero ─────────────────────────────────────────────── */
 .dab-hero{position:relative;border-radius:16px;overflow:hidden;aspect-ratio:16/9;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l2)}
-/* Source switch (image/generated) floating on the preview.
- * Top-LEFT; the status badge (.dab-hero-badge) sits at the top-right, so the two
- * never overlap even on a generated/video background where both are shown at
- * once. Always visible, unlike .dab-hero-veil -- this is the primary control,
- * not a hover action. z-index keeps it above the picture and the empty-state
- * drop target. */
-.dab-hero-switch{position:absolute;top:10px;left:10px;z-index:2}
-/* Scoped tuning only -- .dab-seg is shared with the colour page's scheme switch,
- * so nothing here may leak past this selector. Icons are gone from the labels,
- * the track is tightened, and the active pill is translucent rather than
- * near-opaque so it reads as a tint over the wallpaper, not a white card. */
-/* Track and thumb are both the theme colour, so the pair differs by DENSITY,
- * not hue -- same hue reads as one control with a raised selection, whereas one
- * weight would erase the selection.
- *
- * A plain mix toward black was the first attempt and it fails for dark brand
- * colours (measured contrast: #2b2b2b 1.48, #000 1.00 -- selection invisible),
- * and a lightness-only oklch shift fails the other way (mid-tone #7c3aed
- * dropped to 1.23). So the track is not a computed shade of the brand: it is
- * the brand held back to 30% over a translucent black. That keeps the hue the
- * user asked for, while the page background supplies the darkness -- so the
- * separation comes from a stable luminance floor rather than from guessing how
- * light the brand colour is. */
-/* Scoped to the preview's image/generated switch. Kept on .dab-hero-switch
- * rather than widened to bare .dab-seg, because the base class is the shared
- * primitive -- widening it would restyle every future segmented control in the
- * app. (No backticks in these comments: the sheet is a template literal.)
- * The colour page's scheme picker used to share this look; it is now a row of
- * chips like the background page's 布局模式, so .dab-seg-auto is gone. */
-.dab-hero-switch .dab-seg{padding:2px;gap:2px;background-color:var(--dsw-alias-brand-primary);background-image:linear-gradient(rgba(0,0,0,.62),rgba(0,0,0,.62));border-color:rgba(255,255,255,.16)}
-.dab-hero-switch .dab-seg{backdrop-filter:blur(10px)}
-/* The active pill is the theme colour, matching the primary buttons. The thumb
- * is the element that PAINTS the selection (the buttons are text-only), so it
- * must take the fill and the label must flip to brand-text -- setting only one
- * of the two yields dark ink on a dark brand colour, or a grey pill. */
-.dab-hero-switch .dab-seg-thumb{top:2px;bottom:2px;left:2px;background:var(--dsw-alias-brand-primary);box-shadow:0 2px 10px -2px rgba(0,0,0,.45)}
-.dab-hero-switch .dab-seg-item{height:26px;font-size:12px;color:rgba(255,255,255,.75)}
-.dab-hero-switch .dab-seg-item{padding:0 4px}
-.dab-hero-switch .dab-seg-item.is-active{color:var(--dsw-alias-brand-text)}
 .dab-hero-img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transition:transform .5s cubic-bezier(.22,1,.36,1)}
 .dab-hero:hover .dab-hero-img{transform:scale(1.03)}
 .dab-hero-empty{position:absolute;inset:6px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;color:var(--dsw-alias-label-tertiary);font-size:12.5px;border:1.5px dashed var(--dsw-alias-border-l2);border-radius:12px;cursor:pointer;background:transparent;transition:border-color .25s,color .25s,background .25s;width:auto;height:auto}
 .dab-hero-empty:hover{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}
 .dab-hero-empty.is-over{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 8%,transparent)}
 .dab-hero-badge{position:absolute;top:10px;right:10px;display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 11px;border-radius:99px;background:rgba(0,0,0,.45);color:#fff;font-size:11px;backdrop-filter:blur(6px);pointer-events:none}
-/* Holds four actions now (choose / from-URL / edit / remove), so it wraps
-   instead of overflowing a narrow preview. Right-aligned kept, but the buttons
-   may use a second line rather than spilling past the left edge. */
+/* Holds two actions (choose / edit); it still wraps instead of overflowing a
+   narrow preview. Right-aligned kept, but the buttons may use a second line
+   rather than spilling past the left edge. */
 .dab-hero-veil{position:absolute;left:0;right:0;bottom:0;padding:34px 12px 12px;display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:center;gap:8px;background:linear-gradient(to top,rgba(0,0,0,.55),rgba(0,0,0,0));opacity:0;transform:translateY(6px);transition:opacity .3s ease,transform .3s ease}
 .dab-hero:hover .dab-hero-veil{opacity:1;transform:none}
 /* Lower alpha than a solid button: these sit over the picture, and a fully
@@ -314,56 +319,21 @@ export const UI_CSS = `
  * the chips never have.) */
 .dab-hero-veil .dab-btn.dab-hero-ghost{border-radius:99px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary,var(--dsw-alias-label-tertiary));font-weight:400;backdrop-filter:none}
 .dab-hero-veil .dab-btn.dab-hero-ghost:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary)}
-/* The destructive action keeps red ink even though it shares the chip shape.
-   .dab-btn-danger and the ghost rule are equal weight, so this needs its own
-   explicitly-three-class selector to win deterministically. */
-.dab-hero-veil .dab-btn.dab-hero-ghost.dab-btn-danger{color:#ff8a8a}
-.dab-hero-veil .dab-btn.dab-hero-ghost.dab-btn-danger:hover:not(:disabled){color:#ffb3b3;border-color:#ff8a8a}
-.dab-hero-veil .dab-btn-danger{color:#dc2626}
-
-/* ── generated background type cards ─────────────────────────────────────── */
-.dab-types{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-.dab-type{position:relative;border:1.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);border-radius:14px;padding:10px;cursor:pointer;text-align:left;font:inherit;transition:border-color .25s,transform .25s,box-shadow .25s;animation:dab-type-in .42s cubic-bezier(.22,1,.36,1) both;animation-delay:calc(var(--i,0) * 60ms)}
-.dab-type:hover{transform:translateY(-2px)}
-.dab-type.is-active{border-color:var(--dsw-alias-brand-primary);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-brand-primary) 18%,transparent)}
-.dab-type-thumb{height:62px;border-radius:9px;overflow:hidden;position:relative}
-.dab-type-name{margin-top:9px;font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary)}
-.dab-type-desc{margin-top:2px;font-size:11px;color:var(--dsw-alias-label-tertiary);line-height:1.4}
-.dab-type-check{position:absolute;top:16px;right:16px;width:20px;height:20px;border-radius:50%;background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-text);display:grid;place-items:center;opacity:0;transform:scale(.4);transition:opacity .25s,transform .25s cubic-bezier(.34,1.56,.64,1)}
-.dab-type.is-active .dab-type-check{opacity:1;transform:none}
-.dab-thumb-mesh{background:radial-gradient(circle at 22% 30%,#f472b6,transparent 42%),radial-gradient(circle at 80% 22%,#38bdf8,transparent 46%),radial-gradient(circle at 52% 84%,#fbbf24,transparent 52%),#1e293b}
-.dab-thumb-shader{background:linear-gradient(120deg,#0ea5e9,#8b5cf6,#d946ef,#0ea5e9);background-size:300% 300%;animation:dab-flow 6s linear infinite}
-.dab-thumb-pattern{background-image:radial-gradient(circle,rgba(255,255,255,.92) 1.2px,transparent 1.4px);background-size:10px 10px;background-color:#334155}
-
-/* ── seed row ────────────────────────────────────────────────────────────── */
-.dab-seed{display:flex;align-items:center;gap:13px;padding:12px 14px;border-radius:12px;background:var(--dsw-alias-bg-layer-2);margin-top:14px}
-.dab-seed-ico{color:var(--dsw-alias-brand-primary);display:grid;place-items:center}
-.dab-seed-txt{flex:1;min-width:0}
-.dab-seed-title{font-size:12.5px;font-weight:600;display:flex;align-items:center;gap:6px}
-.dab-seed-desc{font-size:11px;color:var(--dsw-alias-label-tertiary);margin-top:2px}
-.dab-spin{animation:dab-rotate .7s cubic-bezier(.3,.7,.3,1) 1}
 
 /* ── profile page ────────────────────────────────────────────────────────── */
-/* Same minimum as .dab-preset-grid below, so the export/import pair breaks onto
-   two columns at exactly the width the appearance presets do (~350px). At 220px
-   the pair needed 453px together and stacked long after the presets beside it
-   had already gone two-up. */
+/* 150px minimum so the export/import pair sits two-up from roughly 350px of
+   page width; at a 220px minimum the two needed 453px together and stacked on
+   most panel widths. */
 .dab-profile-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:13px}
 .dab-profile-ico{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;margin-bottom:13px;color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent)}
 .dab-profile-title{font-size:14px;font-weight:650}
 .dab-profile-desc{font-size:12px;color:var(--dsw-alias-label-tertiary);line-height:1.55;margin:5px 0 15px}
 
-/* ── presets / profiles / schedule / rotation ────────────────────────────── */
+/* ── profiles / schedule / rotation ──────────────────────────────────────── */
 .dab-row-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
-.dab-preset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(150px,100%),1fr));gap:10px}
-.dab-preset{display:flex;flex-direction:column;align-items:flex-start;gap:3px;padding:12px;border:1.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);border-radius:13px;cursor:pointer;font:inherit;text-align:left;transition:border-color .25s,transform .25s,box-shadow .25s;animation:dab-row-in .34s cubic-bezier(.22,1,.36,1) both;animation-delay:calc(var(--i,0) * 45ms)}
-.dab-preset:hover{transform:translateY(-2px);border-color:var(--dsw-alias-brand-primary);box-shadow:0 8px 22px -12px rgba(0,0,0,.3)}
-.dab-preset-dot{width:22px;height:22px;border-radius:50%;margin-bottom:4px;box-shadow:inset 0 0 0 1px rgba(0,0,0,.12),0 4px 10px -4px rgba(0,0,0,.35);background:var(--dsw-alias-bg-layer-2);display:grid;place-items:center;color:var(--dsw-alias-label-tertiary)}
 /* Transparent sample: the usual two-tone checker, so "no theme color" reads as
    see-through rather than as an empty/selected circle. 6px squares. */
-.dab-preset-dot.is-clear,.dab-profile-dot.is-clear{background-image:conic-gradient(rgba(0,0,0,.18) 0 25%,transparent 0 50%,rgba(0,0,0,.18) 0 75%,transparent 0);background-size:6px 6px;background-color:var(--dsw-alias-bg-layer-2)}
-.dab-preset-name{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary)}
-.dab-preset-desc{font-size:10.5px;line-height:1.45;color:var(--dsw-alias-label-tertiary)}
+.dab-profile-dot.is-clear{background-image:conic-gradient(rgba(0,0,0,.18) 0 25%,transparent 0 50%,rgba(0,0,0,.18) 0 75%,transparent 0);background-size:6px 6px;background-color:var(--dsw-alias-bg-layer-2)}
 .dab-profile-list{display:flex;flex-direction:column;gap:8px;margin-top:12px;animation:dab-list-in .38s cubic-bezier(.22,1,.36,1) both}
 .dab-profile-row{display:flex;align-items:center;gap:11px;padding:9px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-2);animation:dab-row-in .34s cubic-bezier(.22,1,.36,1) both;animation-delay:calc(var(--i,0) * 45ms);transition:border-color .22s ease,background .22s ease}
 .dab-profile-row:hover{border-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 28%,transparent);background:color-mix(in srgb,var(--dsw-alias-label-primary) 4%,var(--dsw-alias-bg-layer-2))}
@@ -464,12 +434,11 @@ export const UI_CSS = `
 @keyframes dab-rise-in{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 @keyframes dab-list-in{from{opacity:0;transform:translateY(-7px)}to{opacity:1;transform:none}}
 @keyframes dab-row-in{from{opacity:0;transform:translateY(6px) scale(.985)}to{opacity:1;transform:none}}
-@keyframes dab-type-in{from{opacity:0;transform:translateY(8px) scale(.97)}to{opacity:1;transform:none}}
-@keyframes dab-spin{to{transform:rotate(360deg)}}
-@keyframes dab-rotate{to{transform:rotate(360deg)}}
+/* Table cells only fade: a per-cell transform would pull the three cells of one
+   row apart by a pixel or two while they animate. */
+@keyframes dab-cell-in{from{opacity:0}to{opacity:1}}
 @keyframes dab-toast-in{from{opacity:0;transform:translate(-50%,10px)}to{opacity:1;transform:translate(-50%,0)}}
 @keyframes dab-zoom-in{from{opacity:0;transform:scale(.94) translateY(8px)}to{opacity:1;transform:none}}
-@keyframes dab-flow{to{background-position:300% 50%}}
 
 /* ── sidebar surface (a dsh-better-sidebar page) ─────────────────────────────
  * Same shell, hosted in a panel that is handed a full-height column (the host's
@@ -491,8 +460,8 @@ export const UI_CSS = `
  * dialog-sized surface. */
 [data-dab-surface="sidebar"].dab-root{height:100%;min-height:0;padding:12px 12px 0}
 [data-dab-surface="sidebar"] .dab-shell{display:flex;flex-direction:column;align-items:stretch;gap:11px;height:100%;min-height:0;max-width:none;padding-bottom:0}
-[data-dab-surface="sidebar"] .dab-nav{gap:0}
-[data-dab-surface="sidebar"] .dab-nav-list{flex-direction:row;gap:2px;overflow-x:auto;overflow-y:hidden;padding-bottom:1px}
+[data-dab-surface="sidebar"] .dab-nav{flex-direction:row;align-items:center;justify-content:space-between;gap:10px}
+[data-dab-surface="sidebar"] .dab-nav-list{flex:1;min-width:0;flex-direction:row;gap:2px;overflow-x:auto;overflow-y:hidden;padding-bottom:1px}
 [data-dab-surface="sidebar"] .dab-nav-list::-webkit-scrollbar{display:none}
 [data-dab-surface="sidebar"] .dab-nav-ind{display:none}
 [data-dab-surface="sidebar"] .dab-nav-item{flex:none;height:32px;gap:7px;padding:0 10px;font-size:12px}
@@ -500,18 +469,9 @@ export const UI_CSS = `
 [data-dab-surface="sidebar"] .dab-page{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding-bottom:16px;scrollbar-width:thin}
 /* Last-resort safety for text that cannot wrap (paths, hex, URLs). */
 [data-dab-surface="sidebar"] .dab-hint,[data-dab-surface="sidebar"] .dab-part-name{overflow-wrap:anywhere}
-/* The panel's width is whatever the user dragged it to, so let the part cards
- * fill as many columns as actually fit instead of hard-coding one. 170px is the
- * narrowest a part card stays readable once its header can wrap (see the head
- * rules below), which puts the second column at roughly a 380px panel — the
- * default right-sidebar width. */
-[data-dab-surface="sidebar"] .dab-grid-parts{grid-template-columns:repeat(auto-fill,minmax(min(170px,100%),1fr));gap:12px}
-[data-dab-surface="sidebar"] .dab-types{grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr))}
 [data-dab-surface="sidebar"] .dab-card{padding:12px}
-[data-dab-surface="sidebar"] .dab-part-head{gap:8px;margin-bottom:10px}
 [data-dab-surface="sidebar"] .dab-part-ico{width:26px;height:26px;border-radius:8px}
 [data-dab-surface="sidebar"] .dab-part-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}
-[data-dab-surface="sidebar"] .dab-part-badge{padding:2px 7px;font-size:10px}
 
 /* Narrow panel: tighten the chrome so the content still has room. */
 @container (max-width:539px){
@@ -521,31 +481,31 @@ export const UI_CSS = `
    * adds jitter under the cursor. */
   [data-dab-surface="sidebar"] .dab-card-hover:hover{transform:none;box-shadow:none}
 }
-/* Roomy panel: behave like the dialog again — its spacing, its type scale, and
- * multi-column grids (a smaller track minimum than the dialog, because the page
- * here is a few hundred px narrower than a dialog's content column). */
+/* Roomy panel: behave like the dialog again — its spacing and its type scale. */
 @container (min-width:540px){
   [data-dab-surface="sidebar"] .dab-shell{gap:16px}
   [data-dab-surface="sidebar"] .dab-page{gap:13px}
   [data-dab-surface="sidebar"] .dab-nav-item{height:34px;font-size:12.5px;padding:0 12px}
-  /* The shared ≤620px rule flattens the type cards to one column, which is right
-   * for a narrow phone-width dialog but wasteful in a roomy panel. */
-  [data-dab-surface="sidebar"] .dab-types{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
 }
 
 /* ── responsive & motion preferences ─────────────────────────────────────── */
 @container (max-width:620px){
   .dab-shell{grid-template-columns:1fr;gap:14px}
   .dab-nav{position:static;flex-direction:row;align-items:center;justify-content:space-between;gap:10px}
-  .dab-nav-list{flex-direction:row;overflow-x:auto;scrollbar-width:none}
+  /* One row, left to right: the tab list takes the left and scrolls inside;
+   * 「立即切换」 + 「启用主题」 hug the right edge of the SAME row. */
+  .dab-nav-list{flex:1;min-width:0;flex-direction:row;overflow-x:auto;scrollbar-width:none}
   .dab-nav-list::-webkit-scrollbar{display:none}
   .dab-nav-ind{display:none}
   .dab-nav-item{flex:none;padding:0 10px}
   .dab-nav-item.is-active{background:var(--dsw-alias-bg-layer-2)}
-  .dab-types{grid-template-columns:1fr}
 }
 @container (min-width:621px){
   .dab-shell{grid-template-columns:158px minmax(0,1fr);gap:26px}
+  /* Vertical rail (settings surface only — the sidebar's nav is always a
+     horizontal row): the controls sit ABOVE the tabs, the master switch's old
+     spot, wrapping inside the 158px column. */
+  [data-dab-surface="settings"] .dab-nav-ctl{order:-1}
 }
 /* Phone: on a handset the settings dialog's content column shrinks to roughly
  * the viewport, and the dialog-sized chrome (18px cards, 21px headings, a 118px
@@ -558,10 +518,6 @@ export const UI_CSS = `
   .dab-page{gap:10px}
   .dab-card{padding:14px;border-radius:14px}
   .dab-wheel-card{padding:14px 10px;gap:16px}
-  /* Three fixed type-card columns need ~400px; two adaptive ones fit 320px. */
-  .dab-types{grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr))}
-  .dab-grid-parts{gap:11px}
-  .dab-part-head{margin-bottom:10px}
   .dab-slider-block + .dab-slider-block{margin-top:10px}
 }
 @media (prefers-reduced-motion:reduce){

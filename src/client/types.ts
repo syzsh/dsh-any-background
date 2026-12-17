@@ -90,22 +90,11 @@ export interface PartBlurs {
   headerBar: number
 }
 
-/** Text-stroke color of one surface group. A preset key plus the free color
- *  used when the key is 'custom' — presets ('theme', 'auto') re-derive from
- *  the live theme so they follow scheme/color changes without a rewrite. */
-export interface StrokeConfig {
-  /** Stroke width in px (0 = off, 0.5 steps). */
-  width: number
-  /** 'auto' (contrast the font color) | 'gray' | 'black' | 'white' | 'theme' | 'custom'. */
-  color: 'auto' | 'gray' | 'black' | 'white' | 'theme' | 'custom'
-  /** Free hex color consumed only when color === 'custom'. */
-  customColor: string
-}
-
-/** Per-part text stroke (-webkit-text-stroke), same group keys as PartBlurs. */
-export type PartStrokes = Record<keyof PartBlurs, StrokeConfig>
-
-export type BackgroundType = 'image' | 'video' | 'mesh' | 'shader' | 'pattern'
+/** The two media a background can be. The procedurally generated kinds (`mesh` /
+ *  `shader` / `pattern`) were removed in v0.6.9; a config still naming one reads
+ *  back as `image` (see the host's `normalizeConfig` and the client's
+ *  `adoptConfig`, which both spell that migration out). */
+export type BackgroundType = 'image' | 'video'
 
 /** Adaptive placement of a static (image/video) background. */
 export type BgMode = 'fit' | 'fill' | 'stretch' | 'tile' | 'center'
@@ -125,13 +114,12 @@ export type SchemeOverride = 'auto' | 'light' | 'dark' | 'system'
  *  opacity) wanted opposite answers, so the conflict is the user's to settle. */
 export type CaptionInkMode = 'auto' | 'theme' | 'white' | 'black'
 
-/** Appearance-only snapshot a saved profile (or built-in preset) restores.
- *  Wallpaper files are machine-local and deliberately excluded. */
+/** Appearance-only snapshot a saved profile restores. Wallpaper files are
+ *  machine-local and deliberately excluded. */
 export interface ProfileAppearance {
   color: [number, number, number] | null
   opacities: PartOpacities
   blurs: PartBlurs
-  strokes: PartStrokes
   settingsOpacity: number
   wallpaperOpacity: number
   blur: number
@@ -219,34 +207,7 @@ export interface ScheduleConfig {
   nightStart: string
 }
 
-export interface MeshGradientParams {
-  type: 'mesh'
-  seed: number
-  scale: number
-  intensity: number
-}
-
-export interface ShaderParams {
-  type: 'shader'
-  preset: 'aurora' | 'nebula' | 'noise' | 'starfield'
-  speed: number
-  scale: number
-  /** Visual random seed; changing it regenerates the same preset with new variation. */
-  seed: number
-}
-
-export interface PatternParams {
-  type: 'pattern'
-  preset: 'dots' | 'waves' | 'poly' | 'rain' | 'contour' | 'meta'
-  density: number
-  scale: number
-  /** Visual random seed; changing it regenerates the same preset with new variation. */
-  seed: number
-}
-
-export type GeneratedBgParams = MeshGradientParams | ShaderParams | PatternParams
-
-/** Material-You-style palette extracted from a wallpaper or generated background. */
+/** Material-You-style palette extracted from a wallpaper. */
 export interface ColorPalette {
   /** Dominant / primary hue (HSL). */
   primary: [number, number, number]
@@ -279,8 +240,6 @@ export interface ThemeConfig {
   opacities: PartOpacities
   /** Per-part interface blur (px). */
   blurs: PartBlurs
-  /** Per-part text stroke (width + color). */
-  strokes: PartStrokes
   /** Settings-panel opacity (0..1). */
   settingsOpacity: number
   /** Wallpaper opacity (0..1). */
@@ -307,10 +266,6 @@ export interface ThemeConfig {
   fontMime: string | null
   /** Whether the stored custom font is applied to the interface. */
   fontEnabled: boolean
-  /** Parameters for generated backgrounds (not used for images). */
-  generatedBg: GeneratedBgParams | null
-  /** Whether to regenerate generated backgrounds on page reload. */
-  regenerateOnReload: boolean
   /** Translucent tint over the conversation text region (0 = none, 1 = solid). */
   chatTextOpacity: number
   /** Translucent tint over the trajectory view surface (0 = none, 1 = solid). */
@@ -336,7 +291,10 @@ export interface ThemeConfig {
    *  switch like `fontEnabled`, so it is not part of a profile's appearance
    *  snapshot. Default false — see the host half's field comment. */
   extractColorOnSwap: boolean
-  /** Recently used wallpapers (newest first, capped by the host half). */
+  /** Master switch (see the host half's field comment): false tears the whole
+   *  theme down; the settings page stays so it can be switched back on. */
+  themeEnabled: boolean
+  /** Recently used wallpapers (newest first, uncapped, de-duplicated). */
   wallpaperHistory: HistoryEntry[]
   /** Saved appearance profiles. */
   profiles: ProfileEntry[]
@@ -357,9 +315,7 @@ export interface ThemeStoreState {
   colorRev: number
   color: [number, number, number] | null
   backgroundType: BackgroundType
-  generatedBg: GeneratedBgParams | null
   bgRev: number
-  regenerateOnReload: boolean
   /** Config metadata snapshot (profiles / rotation / schedule / scheme). */
   profiles: ProfileEntry[]
   rotation: RotationConfig
@@ -406,7 +362,6 @@ export interface ThemeSectionProps {
   setVideo: (source: Blob | string | null, mime: string | null, srcFile?: File | null) => Promise<UploadOutcome>
   setOps: (ops: PartOpacities) => void
   setBlurs: (blurs: PartBlurs) => void
-  setStrokes: (strokes: PartStrokes) => void
   /** Upload a font file (raw bytes stream to disk); resolves with the stored
    *  MIME on success, or a refusal the caller can report. */
   setFont: (file: File) => Promise<UploadOutcome>
@@ -416,13 +371,11 @@ export interface ThemeSectionProps {
   setFontEnabled: (v: boolean) => void
   setSop: (v: number) => void
   setPanelOp: (v: number) => void
-  setBgType: (type: BackgroundType) => void
-  setGeneratedBg: (params: GeneratedBgParams) => void
-  regenerateBg: () => void
-  setRegenerateOnReload: (v: boolean) => void
   extractColor: () => Promise<boolean>
   /** Persist the "re-extract the theme color when the wallpaper changes" switch. */
   setExtractColorOnSwap: (v: boolean) => void
+  /** Flip the master switch and apply or tear down the theme accordingly. */
+  setThemeEnabled: (v: boolean) => void
   /** Save the current appearance as a named profile. */
   saveProfile: (name: string) => boolean
   /** Apply a saved profile by id. */
@@ -441,8 +394,6 @@ export interface ThemeSectionProps {
   renameProfile: (id: string, name: string) => boolean
   /** Duplicate a saved profile under a fresh id (copy of name + appearance). */
   duplicateProfile: (id: string) => boolean
-  /** Apply a built-in preset's appearance bundle. */
-  applyPreset: (appearance: ProfileAppearance) => void
   /** Force the interface scheme ('auto' derives it from the color lightness). */
   setSchemeOverride: (v: SchemeOverride) => void
   /** Patch the day/night schedule config. */
@@ -477,7 +428,7 @@ export interface ThemeSectionProps {
 
 /** The store's bound actions the slots host hands to sectionInject. */
 export interface BoundActions {
-  syncBg: (url: string | null, rev: number, backgroundType?: BackgroundType, generatedBg?: GeneratedBgParams | null, bgRev?: number, regenerateOnReload?: boolean) => void
+  syncBg: (url: string | null, rev: number, backgroundType?: BackgroundType, bgRev?: number) => void
   syncColor: (hsv: [number, number, number], rev: number) => void
   syncMeta: (profiles: ProfileEntry[], rotation: RotationConfig, schedule: ScheduleConfig, schemeOverride: SchemeOverride, activeProfile: string | null, rev: number, history?: HistoryEntry[]) => void
 }

@@ -364,10 +364,10 @@ export async function extractWallpaperColor(dataUrl: string, bgState: BgState): 
   return palette ? palette.primary : null
 }
 
-// One-shot frame brightness analysis: called only when a generated background
-// is switched (from its captured snapshot), never from the animation loop.
-// Decode the frame, downsample to a 32×32 canvas, average Rec.709 luma.
-// Dark frame → light fonts, light frame → dark fonts.
+// One-shot frame brightness analysis: called once per wallpaper URL (image or a
+// captured video frame), never on a timer. Decode the frame, downsample to a
+// 32×32 canvas, average Rec.709 luma. Dark frame → light fonts, light frame →
+// dark fonts.
 
 const ANALYZE_SIDE = 32
 

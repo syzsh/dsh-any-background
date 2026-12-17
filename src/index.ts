@@ -124,21 +124,12 @@ interface PartOpacities {
 interface PartBlurs {
   bg: number; sidebar: number; card: number; settings: number; chat: number; trajectory: number; input: number; panel: number; produced: number; header: number; headerBar: number
 }
-/** Text-stroke color of one surface group; a preset key plus the free color
- *  used only when the key is 'custom'. */
-interface StrokeConfig {
-  width: number
-  color: 'auto' | 'gray' | 'black' | 'white' | 'theme' | 'custom'
-  customColor: string
-}
-type PartStrokes = Record<keyof PartBlurs, StrokeConfig>
-type BackgroundType = 'image' | 'video' | 'mesh' | 'shader' | 'pattern'
+/** The two media a background can be. The procedural kinds (`mesh` / `shader` /
+ *  `pattern`) were removed in v0.6.9; a config still naming one normalizes to
+ *  `image` (see `normalizeConfig`). */
+type BackgroundType = 'image' | 'video'
 type BgMode = 'fit' | 'fill' | 'stretch' | 'tile' | 'center'
 type SchemeOverride = 'auto' | 'light' | 'dark' | 'system'
-type GeneratedBgParams =
-  | { type: 'mesh'; seed: number; scale: number; intensity: number }
-  | { type: 'shader'; preset: 'aurora' | 'nebula' | 'noise'; speed: number; scale: number; seed: number }
-  | { type: 'pattern'; preset: 'dots' | 'waves' | 'poly'; density: number; scale: number; seed: number }
 
 /** Appearance-only snapshot a saved profile restores (wallpaper files are
  *  machine-local and deliberately excluded). */
@@ -146,7 +137,6 @@ interface ProfileAppearance {
   color: [number, number, number] | null
   opacities: PartOpacities
   blurs: PartBlurs
-  strokes: PartStrokes
   settingsOpacity: number
   wallpaperOpacity: number
   blur: number
@@ -234,7 +224,6 @@ interface ThemeConfig {
   color: [number, number, number] | null
   opacities: PartOpacities
   blurs: PartBlurs
-  strokes: PartStrokes
   settingsOpacity: number
   wallpaperOpacity: number
   blur: number
@@ -260,8 +249,6 @@ interface ThemeConfig {
   fontMime: string | null
   /** Whether the stored custom font is applied to the interface. */
   fontEnabled: boolean
-  generatedBg: GeneratedBgParams | null
-  regenerateOnReload: boolean
   chatTextOpacity: number
   trajectoryOpacity: number
   /** Opacity of the dsh-better-sidebar workbench panel. */
@@ -293,6 +280,14 @@ interface ThemeConfig {
    *  and enabling this by default would silently start overriding hand-picked
    *  colors on upgrade. */
   extractColorOnSwap: boolean
+  /** Master switch: false tears the whole theme down (wallpaper, tokens, every
+   *  per-surface override) and hands the host back its own look, while the
+   *  settings page stays registered so the user can turn it back on. Before
+   *  this the only way to get the stock UI back was disabling the plugin on the
+   *  Plugins page, which also hid the settings page. A behavior switch like
+   *  `fontEnabled`, so it is NOT part of `ProfileAppearance`: restoring a saved
+   *  look must not silently re-enable a theme the user switched off. */
+  themeEnabled: boolean
   /** Recently used wallpapers: a small inline thumbnail plus a POINTER back to
    *  the original, so the strip costs kilobytes instead of one full copy per
    *  entry. Two pointer kinds, because the two media differ in size:
@@ -327,19 +322,6 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   color: null,
   opacities: { bg: 0, sidebar: 0.5, card: 0.5, input: 0.5 },
   blurs: { bg: 0, sidebar: 30, card: 30, settings: 30, chat: 30, trajectory: 30, input: 30, panel: 30, produced: 30, header: 30, headerBar: 30 },
-  strokes: {
-    bg: { width: 0, color: 'auto', customColor: '#808080' },
-    sidebar: { width: 0, color: 'auto', customColor: '#808080' },
-    card: { width: 0, color: 'auto', customColor: '#808080' },
-    settings: { width: 0, color: 'auto', customColor: '#808080' },
-    chat: { width: 0, color: 'auto', customColor: '#808080' },
-    trajectory: { width: 0, color: 'auto', customColor: '#808080' },
-    input: { width: 0, color: 'auto', customColor: '#808080' },
-    panel: { width: 0, color: 'auto', customColor: '#808080' },
-    produced: { width: 0, color: 'auto', customColor: '#808080' },
-    header: { width: 0, color: 'auto', customColor: '#808080' },
-    headerBar: { width: 0, color: 'auto', customColor: '#808080' },
-  },
   settingsOpacity: 0.5,
   wallpaperOpacity: 1,
   blur: 0,
@@ -352,8 +334,6 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   videoKey: null,
   fontMime: null,
   fontEnabled: true,
-  generatedBg: null,
-  regenerateOnReload: false,
   chatTextOpacity: 0.5,
   trajectoryOpacity: 0.5,
   panelOpacity: 0.5,
@@ -363,6 +343,7 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   captionInk: 'auto',
   protectThirdParty: true,
   extractColorOnSwap: true,
+  themeEnabled: true,
   wallpaperHistory: [],
   profiles: [],
   rotation: { enabled: false, mode: 'shuffle', interval: 'daily', current: 0, items: [], lastRotate: null },
@@ -493,26 +474,6 @@ function normalizeBgState(s: Partial<BgState>): BgState {
 }
 
 /** Coerce an unknown persisted value into a valid ThemeConfig, falling back per-field. */
-const STROKE_GROUPS = ['bg', 'sidebar', 'card', 'settings', 'chat', 'trajectory', 'input', 'panel', 'produced', 'header', 'headerBar'] as const
-const STROKE_COLOR_KEYS = ['auto', 'gray', 'black', 'white', 'theme', 'custom'] as const
-const HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/
-
-function normalizeStroke(raw: unknown): StrokeConfig {
-  const s = (raw ?? {}) as Partial<StrokeConfig>
-  return {
-    width: clamp(s.width, 0, 4, 0),
-    color: STROKE_COLOR_KEYS.includes(s.color as StrokeConfig['color']) ? s.color as StrokeConfig['color'] : 'auto',
-    customColor: typeof s.customColor === 'string' && HEX_RE.test(s.customColor) ? s.customColor : '#808080',
-  }
-}
-
-function normalizeStrokes(raw: unknown): PartStrokes {
-  const s = (raw ?? {}) as Partial<PartStrokes>
-  const out = {} as PartStrokes
-  for (const k of STROKE_GROUPS) out[k] = normalizeStroke(s[k])
-  return out
-}
-
 function normalizeConfig(raw: unknown): ThemeConfig {
   const r = (raw ?? {}) as Partial<ThemeConfig> & { opacity?: unknown }
   const c = r.color
@@ -520,18 +481,16 @@ function normalizeConfig(raw: unknown): ThemeConfig {
     Array.isArray(c) && c.length === 3 && c.every(x => typeof x === 'number' && isFinite(x))
       ? [clamp(c[0], 0, 360, 220), clamp(c[1], 0, 1, 0.55), clamp(c[2], 0, 1, 0.25)]
       : null
-  const bgType: BackgroundType = ['image', 'video', 'mesh', 'shader', 'pattern'].includes(r.backgroundType as string)
-    ? (r.backgroundType as BackgroundType)
-    : DEFAULT_CONFIG.backgroundType
+  // Only the two media remain (v0.6.9 removed the procedural kinds). A config
+  // still naming `mesh` / `shader` / `pattern` normalizes to `image`: those
+  // backgrounds had no bytes on disk, so the uploaded picture is what the user
+  // is left with. Spelled out rather than left to "unknown → default" so the
+  // migration is a decision, not a coincidence (the client's `adoptConfig`
+  // says the same, and the smoke asserts both).
+  const bgType: BackgroundType = r.backgroundType === 'video' ? 'video' : 'image'
   const bgMode: BgMode = ['fill', 'fit', 'stretch', 'center', 'tile'].includes(r.bgMode as string)
     ? (r.bgMode as BgMode)
     : DEFAULT_CONFIG.bgMode
-  const gen = r.generatedBg && typeof r.generatedBg === 'object'
-    ? (r.generatedBg as { type?: string })
-    : null
-  const generatedBg: ThemeConfig['generatedBg'] = gen && gen.type === bgType
-    ? normalizeGeneratedBg(r.generatedBg as GeneratedBgParams)
-    : null
   // Migration: the legacy single main-interface opacity becomes per-part,
   // keeping the sidebar's former +0.08 offset.
   const legacy = typeof r.opacity === 'number' ? r.opacity : null
@@ -550,7 +509,6 @@ function normalizeConfig(raw: unknown): ThemeConfig {
       input: clamp(ops.input, 0, 1, DEFAULT_CONFIG.opacities.input),
     },
     blurs,
-    strokes: normalizeStrokes(r.strokes),
     settingsOpacity: clamp(r.settingsOpacity, 0, 1, DEFAULT_CONFIG.settingsOpacity),
     wallpaperOpacity: clamp(r.wallpaperOpacity, 0, 1, DEFAULT_CONFIG.wallpaperOpacity),
     blur: clamp(r.blur, 0, 60, DEFAULT_CONFIG.blur),
@@ -567,8 +525,6 @@ function normalizeConfig(raw: unknown): ThemeConfig {
     videoKey: typeof r.videoKey === 'string' && isAbsolute(r.videoKey) ? r.videoKey : null,
     fontMime: typeof r.fontMime === 'string' ? r.fontMime : null,
     fontEnabled: typeof r.fontEnabled === 'boolean' ? r.fontEnabled : DEFAULT_CONFIG.fontEnabled,
-    generatedBg,
-    regenerateOnReload: typeof r.regenerateOnReload === 'boolean' ? r.regenerateOnReload : DEFAULT_CONFIG.regenerateOnReload,
     chatTextOpacity: clamp(r.chatTextOpacity, 0, 1, DEFAULT_CONFIG.chatTextOpacity),
     trajectoryOpacity: clamp(r.trajectoryOpacity, 0, 1, DEFAULT_CONFIG.trajectoryOpacity),
     panelOpacity: clamp(r.panelOpacity, 0, 1, DEFAULT_CONFIG.panelOpacity),
@@ -578,6 +534,7 @@ function normalizeConfig(raw: unknown): ThemeConfig {
     captionInk: r.captionInk === 'theme' || r.captionInk === 'white' || r.captionInk === 'black' ? r.captionInk : 'auto',
     protectThirdParty: typeof r.protectThirdParty === 'boolean' ? r.protectThirdParty : DEFAULT_CONFIG.protectThirdParty,
     extractColorOnSwap: typeof r.extractColorOnSwap === 'boolean' ? r.extractColorOnSwap : DEFAULT_CONFIG.extractColorOnSwap,
+    themeEnabled: typeof r.themeEnabled === 'boolean' ? r.themeEnabled : DEFAULT_CONFIG.themeEnabled,
     wallpaperHistory: normalizeHistory(r.wallpaperHistory),
     profiles: normalizeProfiles(r.profiles),
     rotation: normalizeRotation(r.rotation),
@@ -587,42 +544,17 @@ function normalizeConfig(raw: unknown): ThemeConfig {
   }
 }
 
-function normalizeGeneratedBg(p: GeneratedBgParams): GeneratedBgParams | null {
-  if (p.type === 'mesh') {
-    return {
-      type: 'mesh',
-      seed: typeof p.seed === 'number' ? p.seed : 0,
-      scale: clamp(p.scale, 0.3, 3, 1),
-      intensity: clamp(p.intensity, 0, 1, 0.6),
-    }
-  }
-  if (p.type === 'shader') {
-    return {
-      type: 'shader',
-      preset: ['aurora', 'nebula', 'noise', 'starfield'].includes(p.preset) ? p.preset : 'aurora',
-      speed: clamp(p.speed, 0, 2, 0.3),
-      scale: clamp(p.scale, 0.3, 3, 1),
-      seed: typeof p.seed === 'number' ? Math.floor(p.seed) : 0,
-    }
-  }
-  if (p.type === 'pattern') {
-    return {
-      type: 'pattern',
-      preset: ['dots', 'waves', 'poly', 'rain', 'contour', 'meta'].includes(p.preset) ? p.preset : 'dots',
-      density: clamp(p.density, 0, 1, 0.5),
-      scale: clamp(p.scale, 0.3, 3, 1),
-      seed: typeof p.seed === 'number' ? Math.floor(p.seed) : 0,
-    }
-  }
-  return null
-}
-
 // ── Profiles / rotation / schedule normalization ──────────────────────────────
 const MAX_PROFILES = 20
 const MAX_ROTATION_ITEMS = 30
 const MAX_THUMB_BYTES = 64 * 1024
-/** How many recently used wallpapers the strip keeps. */
-const MAX_HISTORY_ITEMS = 10
+// The recent strip has no cap (v0.6.9). It used to keep the newest 10, but the
+// list is the user's own history of backgrounds: each entry is a
+// few-hundred-KB image copy or a bare path pointer (videos), so there is no
+// storage reason to throw any away, and a tile the user wanted to get back to
+// silently falling off the end read as "it forgot my wallpaper". The list is
+// still de-duplicated on source identity, so the count is the number of
+// distinct pictures ever picked.
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
 /** Coerce an unknown value into a ProfileAppearance (appearance subset only). */
@@ -646,7 +578,6 @@ function normalizeProfileAppearance(raw: unknown): ProfileAppearance {
       input: clamp(ops.input, 0, 1, DEFAULT_CONFIG.opacities.input),
     },
     blurs,
-    strokes: normalizeStrokes(a.strokes),
     settingsOpacity: clamp(a.settingsOpacity, 0, 1, DEFAULT_CONFIG.settingsOpacity),
     wallpaperOpacity: clamp(a.wallpaperOpacity, 0, 1, DEFAULT_CONFIG.wallpaperOpacity),
     blur: clamp(a.blur, 0, 60, DEFAULT_CONFIG.blur),
@@ -867,7 +798,13 @@ async function readConfig(): Promise<ThemeConfig> {
 // look like it "saved" (it stays live in memory) and then revert on the next
 // load. Warn once per unknown key so that drift shows up in the host log
 // instead of quietly discarding a setting.
-const LEGACY_CONFIG_KEYS = new Set(['opacity'])
+// Keys a config on disk may still carry that this half deliberately no longer
+// writes: `opacity` (folded into the per-part map), the two removed
+// procedural-background fields and the removed per-part text-stroke map
+// `strokes` (v0.6.9 — the feature is gone, so a stored map is simply dropped on
+// the next write). Listing them keeps an old config from producing a drift
+// warning that reads like a half-declared key.
+const LEGACY_CONFIG_KEYS = new Set(['opacity', 'generatedBg', 'regenerateOnReload', 'strokes'])
 const warnedConfigKeys = new Set<string>()
 
 function warnUnknownConfigKeys(raw: unknown, normalized: ThemeConfig): void {
@@ -884,7 +821,7 @@ function warnUnknownConfigKeys(raw: unknown, normalized: ThemeConfig): void {
     warn(key)
   }
   // Nested appearance maps drift the same way (e.g. blurs.produced).
-  for (const group of ['blurs', 'opacities', 'strokes'] as const) {
+  for (const group of ['blurs', 'opacities'] as const) {
     const got = r[group]
     if (got === null || typeof got !== 'object') continue
     const have = new Set(Object.keys(normalized[group] as unknown as Record<string, unknown>))
@@ -1083,8 +1020,8 @@ function safeHistoryFile(name: unknown): string | null {
   return typeof name === 'string' && /^[A-Za-z0-9._-]+$/.test(name) && !name.startsWith('.') ? name : null
 }
 
-/** Normalize the persisted history list: drop entries that lost their pointer,
- *  keep the newest MAX_HISTORY_ITEMS, and reject thumbs over the cap. Order is
+/** Normalize the persisted history list: drop entries that lost their pointer
+ *  and reject thumbs over the cap; there is no length cap (v0.6.9). Order is
  *  meaningful (newest first) and preserved as written. */
 /**
  * What makes two strip entries "the same picture".
@@ -1149,7 +1086,7 @@ function normalizeHistory(raw: unknown): HistoryEntry[] {
     }
     deduped.push(e)
   }
-  return deduped.slice(0, MAX_HISTORY_ITEMS)
+  return deduped
 }
 
 async function handleRotationAdd(payload: unknown): Promise<{ ok: boolean; index?: number; items?: RotationItem[]; error?: string }> {
@@ -2432,21 +2369,47 @@ async function advanceRotationIfDue(): Promise<boolean> {
     console.error('dsh-any-background: failed to advance the rotation pool:', applied.error)
     return false
   }
-  // Persist only the rotation fields, merged into the FRESHEST on-disk config:
-  // the browser half saves slider moves on a 250 ms debounce, and writing the
-  // snapshot read at the top of this function (before the multi-MB file copy)
-  // would clobber a save that landed in that window. Reading back-to-back with
-  // the write minimizes the window, and only rotation is overwritten. The merge
-  // builds a COPY — readConfig hands back its cached object, and mutating that
-  // in place would leave the cache describing a rotation the disk never got if
-  // the write below fails.
-  const merged: ThemeConfig = {
-    ...(await readConfig()),
-    rotation: { ...rot, current: idx, lastRotate: now.toISOString() },
-  }
+  // A rotation step is a background change, so it belongs in the recent list —
+  // the same rule `handleRotationSet` follows, dispatched by the media that
+  // actually landed in the foreground (`applied.kind`): a video is recorded by
+  // POINTER, an image by archiving the slot copy. Recorded BEFORE the config
+  // write below, so the `read` that triggered this advance answers with a
+  // config that already carries the new entry.
+  try {
+    if (applied.kind === 'video' && item.srcPath !== undefined) {
+      await recordVideoHistory(item.srcPath, item.thumb, applied.mime ?? null)
+    } else {
+      await recordImageHistoryFromSlot(item.thumb, rotationOrigin(item) ?? undefined)
+    }
+  } catch { /* recorder logs and swallows */ }
+  // The foreground TYPE moves with the pool item, and this is the one switch
+  // the manual path (`handleRotationSet`) gets from its client and the
+  // automatic one has nobody to get it from. Without it `backgroundType` stayed
+  // on the previous media, so `read` reported BOTH slot URLs and the client kept
+  // painting the old one: a pool of videos never took the screen on a reload
+  // (the step was invisible, and the clip's bytes sat in the slot unused).
+  // `videoMime` / `videoKey` need no line here — `installVideoFromPath` already
+  // wrote them, and the image branch's `clearVideoSlot()` already cleared the key.
+  //
+  // Persist merged into the FRESHEST on-disk config, under the same lock the
+  // recorders use: the browser half saves slider moves on a 250 ms debounce and
+  // the history record above just wrote, so writing the snapshot read at the top
+  // of this function (before the multi-MB file copy) would clobber either. The
+  // merge builds a COPY — readConfig hands back its cached object, and mutating
+  // that in place would leave the cache describing a rotation the disk never got
+  // if the write below fails. The rotation fields come from the freshest config
+  // too, with only the cursor and the cadence stamp overridden.
   // A failed write means lastRotate/current never land on disk — report "not
   // advanced" so the client-side fallback performs (and persists) the switch.
-  if (!(await writeConfig(merged))) return false
+  const persisted = await withHistoryLock(async () => {
+    const fresh = await readConfig()
+    return writeConfig({
+      ...fresh,
+      rotation: { ...fresh.rotation, current: idx, lastRotate: now.toISOString() },
+      backgroundType: applied.kind,
+    })
+  })
+  if (!persisted) return false
   return true
 }
 
@@ -2685,19 +2648,55 @@ export function apply(ctx: any): void {
   // The RPC channel is mounted here directly through `webServer.register`
   // (rather than `connection.rpc.handle`, whose effect binds to the connection
   // service's own context and never mounts on some 0.1.5 hosts), mirroring the
-  // working `/api` route: keep the Host/Origin fence + browser auth via
-  // `requestRejection`, then bridge the JSON envelope inline.
+  // working `/api` route: bridge the JSON envelope inline, and leave admission
+  // to whichever shape the host offers (see the block below).
   ctx.inject(['connection', 'webServer'], (webCtx: any) => {
+    // ── Which admission shape is this host? ──────────────────────────────
+    // Up to 0.2.1-rc.3 every route was public and the plugin fenced the two
+    // writing surfaces itself through `connection.requestRejection(req)`.
+    // 0.2.2-rc.2 removed that method and gave each route its own `auth` policy,
+    // defaulting to `required`. Both halves of that change break the old code
+    // at once, and silently: a handler that still calls `requestRejection`
+    // throws on its FIRST line (the webserver answers 400, so every RPC fails
+    // and the client restores an empty theme — the "all my wallpapers are
+    // gone" report), while a serve route that never declared `auth` now answers
+    // 401 to the browser's credential-free `<img>`/`<video>` fetch.
+    //
+    // Detect the shape once and keep BOTH hosts working, with every surface
+    // keeping exactly the policy it always had:
+    //   · RPC channel + the POST upload routes — authenticated. Legacy: the
+    //     manual fence. New: the route's own `auth: 'required'`, which the
+    //     webserver enforces BEFORE the handler runs and reports by passing the
+    //     admitted Peer as the third argument — so there is nothing left to
+    //     re-check here, and a second `admit` would only mint a Peer nobody
+    //     uses.
+    //   · the GET/HEAD serve routes — credential-free, because `<img>` and
+    //     `<video>` fetch them. Legacy: no fence at all. New: an explicit
+    //     `auth: 'anonymous'`; Connection's source checks still apply to those.
+    // The `auth` field is added ONLY on the new shape: an older webserver never
+    // saw it, so the legacy registration stays byte-identical.
+    const legacyAdmission = typeof webCtx.connection?.requestRejection === 'function'
+    if (!legacyAdmission && typeof webCtx.connection?.admit !== 'function') {
+      console.warn('dsh-any-background: connection exposes neither requestRejection nor admit — the route auth policy is the only fence')
+    }
+    const routeAuth = (policy: 'anonymous' | 'required'): { auth?: 'anonymous' | 'required' } =>
+      legacyAdmission ? {} : { auth: policy }
+
     webCtx.effect(
       () => webCtx.webServer.register({
         kind: 'prefix',
         path: RPC_CHANNEL,
+        ...routeAuth('required'),
         handler: async (req: any, res: any) => {
-          const rejection = webCtx.connection.requestRejection(req)
-          if (rejection !== undefined) {
-            res.writeHead(rejection)
-            res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
-            return
+          // Legacy only: on the new shape the route policy already admitted (or
+          // refused) this request before the handler was called.
+          if (legacyAdmission) {
+            const rejection = webCtx.connection.requestRejection(req)
+            if (rejection !== undefined) {
+              res.writeHead(rejection)
+              res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
+              return
+            }
           }
           if (req.method !== 'POST') {
             res.writeHead(405, { 'Content-Type': 'application/json' })
@@ -2765,7 +2764,10 @@ export function apply(ctx: any): void {
     // The GET/HEAD serve routes stay open (the browser's <img>/<video> fetches
     // carry no auth headers); the POST upload routes get the same Host/Origin
     // fence as the RPC channel so a stray cross-origin page cannot write files.
+    // On the new shape that fence IS the route's `auth: 'required'`, and the
+    // raw handler is handed over so the webserver awaits it and sees its errors.
     const fenceUpload = (handler: (req: any, res: any) => Promise<void>) => (req: any, res: any): void => {
+      if (!legacyAdmission) { void handler(req, res); return }
       const rejection = webCtx.connection.requestRejection(req)
       if (rejection !== undefined) {
         res.writeHead(rejection)
@@ -2774,32 +2776,34 @@ export function apply(ctx: any): void {
       }
       void handler(req, res)
     }
+    const uploadHandler = (handler: (req: any, res: any) => Promise<void>) =>
+      legacyAdmission ? fenceUpload(handler) : handler
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'prefix', path: VIDEO_ROUTE, handler: serveVideo }),
+      () => webCtx.webServer.register({ kind: 'prefix', path: VIDEO_ROUTE, handler: serveVideo, ...routeAuth('anonymous') }),
       'dsh-any-background: video route',
     )
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'exact', path: UPLOAD_ROUTE, handler: fenceUpload(handleVideoUpload) }),
+      () => webCtx.webServer.register({ kind: 'exact', path: UPLOAD_ROUTE, handler: uploadHandler(handleVideoUpload), ...routeAuth('required') }),
       'dsh-any-background: upload route',
     )
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'prefix', path: WALLPAPER_ROUTE, handler: serveWallpaper }),
+      () => webCtx.webServer.register({ kind: 'prefix', path: WALLPAPER_ROUTE, handler: serveWallpaper, ...routeAuth('anonymous') }),
       'dsh-any-background: wallpaper route',
     )
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'exact', path: WALLPAPER_UPLOAD_ROUTE, handler: fenceUpload(handleWallpaperUpload) }),
+      () => webCtx.webServer.register({ kind: 'exact', path: WALLPAPER_UPLOAD_ROUTE, handler: uploadHandler(handleWallpaperUpload), ...routeAuth('required') }),
       'dsh-any-background: wallpaper upload route',
     )
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'prefix', path: ROTATION_FILE_ROUTE, handler: serveRotationFile }),
+      () => webCtx.webServer.register({ kind: 'prefix', path: ROTATION_FILE_ROUTE, handler: serveRotationFile, ...routeAuth('anonymous') }),
       'dsh-any-background: rotation file route',
     )
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'prefix', path: FONT_ROUTE, handler: serveFont }),
+      () => webCtx.webServer.register({ kind: 'prefix', path: FONT_ROUTE, handler: serveFont, ...routeAuth('anonymous') }),
       'dsh-any-background: font route',
     )
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'exact', path: FONT_UPLOAD_ROUTE, handler: fenceUpload(handleFontUpload) }),
+      () => webCtx.webServer.register({ kind: 'exact', path: FONT_UPLOAD_ROUTE, handler: uploadHandler(handleFontUpload), ...routeAuth('required') }),
       'dsh-any-background: font upload route',
     )
   })

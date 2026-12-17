@@ -38,6 +38,16 @@
  *  session header's View row grows a More menu that portals to `body` — already a
  *  header candidate through the tagger's portaled arm.
  *
+ *  `0.2.1` ALSO answers for `0.3.0-rc.2` (the table's last row). A new MINOR line
+ *  opened, and every question this table asks still has the 0.2.1 answer — so it
+ *  joins that channel rather than opening a folder that would assert the same
+ *  things twice (the folder is keyed by what its FACTS cover, not by the version
+ *  number's shape). What was re-read at that tag, and why none of it moves a
+ *  field, is written out in `versions/v0-2-1/adapter.ts`; the short version is
+ *  that the token contract, the dockkit slide owner, the five header slot keys
+ *  and the plugin-manager anchors are unchanged, and the new menu shape that did
+ *  appear reads the very tokens the existing answer already writes.
+ *
  *  The 0.1.5 / 0.1.6 / 0.1.7 channels are GONE: their folders went with them, and a
  *  channel with no folder is a compile error, not a fallback. A host still sitting
  *  on that era clamps to the oldest row here and says so (`nearest`). */
@@ -79,6 +89,11 @@ export const SUPPORTED_RELEASES: readonly SupportedRelease[] = [
   { channel: '0.2.1', release: '0.2.1-rc.1' },
   { channel: '0.2.1', release: '0.2.1-rc.2' },
   { channel: '0.2.1', release: '0.2.1-rc.3' },
+  // The 0.3.0 line's first verified build. It answers every question this table
+  // asks with the 0.2.1 facts (see the `HostChannel` note and the adapter
+  // folder), so it joins that channel: a row is what moves the verdict from
+  // `nearest` to `exact`, and a folder would only duplicate the assertions.
+  { channel: '0.2.1', release: '0.3.0-rc.2' },
 ]
 
 /** How the chosen adapter relates to the release that was detected. Reported so a

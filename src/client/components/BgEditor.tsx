@@ -249,6 +249,9 @@ export function BgEditor({ url, t, onClose, onCommit }: {
       <div
         ref={setOverlayEl}
         className="dab-overlay"
+        // See ColorPicker.tsx: this full-viewport editor covers the draggable
+        // header, so macOS Desktop needs its visible box excluded explicitly.
+        data-window-drag-exclude
         style={{
           // The modal owns every gesture inside it: without this, a pinch or a
           // drag started on the dimmed backdrop is claimed by the browser, which

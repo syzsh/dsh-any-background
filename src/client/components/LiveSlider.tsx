@@ -8,9 +8,10 @@ import type { CSSProperties } from 'react'
  * the canonical default. The track fill is a gradient driven by the --pct
  * custom property, updated imperatively alongside the thumb.
  */
-export function LiveSlider({ min, max, step, def, fmt, label, onInput, onChange }: {
+export function LiveSlider({ min, max, step, def, fmt, label, ariaLabel, onInput, onChange }: {
   min: number; max: number; step: number; def: number
-  fmt: (v: number) => string; label?: string; onInput?: (v: number) => void; onChange: (v: number) => void
+  fmt: (v: number) => string; label?: string; ariaLabel?: string
+  onInput?: (v: number) => void; onChange: (v: number) => void
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
   const valRef = useRef<HTMLSpanElement>(null)
@@ -29,7 +30,7 @@ export function LiveSlider({ min, max, step, def, fmt, label, onInput, onChange 
   fmtRef.current = fmt
 
   // Controlled sync: keep the knob and label aligned with the canonical prop
-  // so external updates (presets, regeneration, imports) never leave it stale.
+  // so external updates (imports, profile restores) never leave it stale.
   useEffect(() => {
     if (inputRef.current) {
       inputRef.current.value = String(def)
@@ -51,12 +52,13 @@ export function LiveSlider({ min, max, step, def, fmt, label, onInput, onChange 
   return (
     <div className="dab-slider-block">
       {label ? <span className="dab-slider-label">{label}</span> : null}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+      <div className="dab-slider-line">
         <input
           ref={inputRef} type="range" className="dab-slider"
+          aria-label={ariaLabel}
           style={{ '--pct': ((def - min) / (max - min)) * 100 } as CSSProperties}
           min={min} max={max} step={step} defaultValue={def}
-          title={label ? `${label} · ${fmt(def)}` : fmt(def)}
+          title={[label ?? ariaLabel, fmt(def)].filter(Boolean).join(' · ')}
           onDoubleClick={() => apply(def)}
           onInput={e => {
             const el = e.target as HTMLInputElement

@@ -5,7 +5,10 @@ export const SUN_PATHS = '<path d="M11.3496 8C11.3496 6.14985 9.85015 4.65039 8 
 
 export function SunIcon({ size = 16, className }: { size?: number; className?: string }) {
   return (
-    <svg width={size} height={size} className={className} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" dangerouslySetInnerHTML={{ __html: SUN_PATHS }} />
+    // `data-dsh-any-icon` marks the glyph as ours: the settings-nav fallback
+    // patch (index.tsx) skips a cell that already shows it, which is what keeps
+    // the slot-rendered icon and the patch from fighting over the same cell.
+    <svg data-dsh-any-icon="1" width={size} height={size} className={className} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" dangerouslySetInnerHTML={{ __html: SUN_PATHS }} />
   )
 }
 
@@ -135,7 +138,7 @@ export const XIcon = ({ size, className }: { size?: number; className?: string }
   <Glyph size={size} className={className}><path d="M4 4l8 8M12 4l-8 8" /></Glyph>
 )
 
-/** Letterform glyph: a stroked capital A (the font/type page + nav entry). */
+/** Letterform glyph: a stroked capital A (the custom font card). */
 export const FontIcon = ({ size, className }: { size?: number; className?: string }) => (
   <Glyph size={size} className={className}><path d="M4 12.2 8 3.8l4 8.4" /><path d="M5.6 9.6h4.8" /></Glyph>
 )
@@ -147,4 +150,3 @@ export const PlayIcon = ({ size, className }: { size?: number; className?: strin
 export const PauseIcon = ({ size, className }: { size?: number; className?: string }) => (
   <Glyph size={size} className={className}><path d="M5.4 3.4v9.2M10.6 3.4v9.2" /></Glyph>
 )
-

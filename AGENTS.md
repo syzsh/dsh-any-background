@@ -74,11 +74,12 @@ npm test                            # 真起宿主半侧，跑「写盘 → 重�
 浏览器半侧 `adoptConfig()` 的列表里却有，读回时用客户端默认值回填。
 
 **检查路径**（新增/改名任何配置键，五处全要走）：
-`src/index.ts` 的 `ThemeConfig` → `DEFAULT_CONFIG` → `normalizeConfig`（含 `blurs` / `strokes`
-子白名单、`STROKE_GROUPS`）→ `ProfileAppearance` + `normalizeProfileAppearance`（如果要进 Profile）
+`src/index.ts` 的 `ThemeConfig` → `DEFAULT_CONFIG` → `normalizeConfig`（含 `blurs` 子白名单）
+→ `ProfileAppearance` + `normalizeProfileAppearance`（如果要进 Profile）
 → `src/client/types.ts` + `src/client/state.ts` 的 `DEFAULT_CONFIG` / `adoptConfig` / `r*()` 读函数。
 
 **实例**：v0.2.8 `produced`、v0.3.8 `blurs.headerBar` / `headerBarOpacity` / `strokes.headerBar`
+（描边功能已于 v0.6.9 整体删除，见 §2-K「删枚举值时，删掉的键不能读成漂移」）
 （issue #28、#29②）、v0.3.9 `captionInk`。
 **防线**：`scripts/smoke.mjs` —— 每加一个键加一条断言（默认值 + 写入落盘 + 重读一致 + 非法值塌回
 默认 + 无 drift 警告）。
@@ -94,6 +95,17 @@ npm test                            # 真起宿主半侧，跑「写盘 → 重�
 **测试注意**：端点格式是 `dshAnyBackground/<method>`，**URL 尾段和 envelope 的 `method` 两处都要**，
 写成裸方法名会得到 `unknown endpoint`（曾实际触发）。
 
+**宿主鉴权形状（0.2.2-rc.2 起，v0.6.9）**：`connection.requestRejection` 被移除，webServer 路由改为自带
+`auth: 'anonymous' | 'required' | 'deny'`（**默认 `required`**）。两半同时命中旧代码，而且都无声：
+handler 第一行调已删除的方法 → `TypeError` → webserver 回 400 → 每个 RPC 失败、客户端按默认配置恢复
+（用户看到的是"壁纸全没了"，而盘上数据完好、设置页也还在）；没声明 `auth` 的 GET 路由回 401，
+`<img>`/`<video>` 取不到。**规则**：启动时探测一次（`typeof connection.requestRejection === 'function'`），
+旧宿主保持原样；新宿主按"每个表面维持它一直以来的策略"注册 —— RPC 通道与三个 POST 上传路由
+`auth: 'required'`，壁纸/视频/字体/轮换文件的 GET 路由 `auth: 'anonymous'`（Connection 的来源检查仍在）。
+`auth` 字段**只**在新宿主上加：旧宿主的注册对象必须逐字节不变。`scripts/smoke.mjs` 第 8 段用一个
+**没有** `requestRejection` 的宿主上下文跑完整往返；把构建产物改回"无条件调用"会红
+（`TypeError: webCtx.connection.requestRejection is not a function`，与线上同形）。
+
 ### C. 宿主版本门禁
 
 **症状**：新宿主一发布，插件整包不加载，界面无任何提示（issue #19、#20）。
@@ -105,6 +117,11 @@ npm test                            # 真起宿主半侧，跑「写盘 → 重�
 
 **红线**：**不要 fail closed**，收窄门禁 = 插件整包不可用。策略是"逐点名列举已验证构建 + 一个不封顶的 `>=`"。
 装/更新插件后必须重启宿主（门禁在**组装 profile 时**跑，不在更新时跑）—— 这条要写进 issue 回复。
+
+**0.3.0-rc.2 实测**：`engines.dsh` 存在时宿主**只**看它（`dsh-app-boot` 的 `evaluatePluginCompatibility`：
+有 `engines.dsh` 就忽略 dsh peer）；`dsh.compatibility.dsh` / `dshReleases` 在 0.3.0 的清单 schema 里
+**已经没有读者**（`DshManifest` 只剩 `manifestVersion` / `bundle` / `profile` / `client`）。四处仍一起改，
+但要知道只有第一处真的在门禁。
 
 ### D. 版本事实隔离
 
@@ -119,7 +136,22 @@ npm test                            # 真起宿主半侧，跑「写盘 → 重�
 - 未验证的新构建：夹到最近的行并在日志里说明（`detect.ts` 的 `exact` / `line` / `nearest`）。
   猜错至多影响一个滑块；门禁失败则整个插件不加载。
 - **删旧目录要连根删**：`SUPPORTED_RELEASES` 行、渠道键、失去引用者的常量（`LEGACY_MENU_SURFACE`、
-  `prereleaseOf` 都是这么清掉的）。
+  `prereleaseOf` 都是这么清掉的）。v0.6.9 删「动态生成」时按同一条清掉了失去引用者的全部东西：
+  `utils/bg-generators.ts`、`wpUrl` / `setWpUrl`（它只为生成的快照而存在）、`setBgType` /
+  `setBackgroundType`、33 个 i18n key、4 个 keyframes、`.dab-hero-switch` / `.dab-types` /
+  `.dab-seed` 三组样式和两张截图。删完跑一遍 `tsc`（`noUnusedLocals` 会点名剩下的死引用）再 grep
+  一遍关键词。
+- **探测参数是值还是 Promise 必须对齐**（v0.6.9）：`apply` 把 `readInstallAnchor(ctx)`（一个 Promise）
+  传给 `resolveHostInfo(installAnchor: unknown)`，而后者直接 `typeof anchor !== 'string'` —— 自 v0.5.2
+  引入 `readInstallAnchor` 起第一跳恒失败，`~/.dsh` 这类 basename 不是版本的家目录于是永远落到
+  `unknown` 适配层，整套版本事实目录对这类安装**从未生效**。修法是探测函数自己 `await`（对普通值是
+  空操作）。断言在 smoke：`read: the host verdict comes from the install anchor`（把 `await` 去掉会红成
+  `{version: null, channel: 'unknown'}`）。
+- **不需要改动的新构建不开新目录**（v0.6.9 的 0.3.0-rc.2）：它对适配层四个字段的回答与 `v0-2-1` 完全
+  一致（逐条证据写在 `versions/v0-2-1/adapter.ts` 的 `Re-checked at 0.3.0-rc.2` 段），所以只加
+  `SUPPORTED_RELEASES` 一行（渠道仍是 `0.2.1`）—— 这正是 `registry.ts` 注释里写着的规则。**新出现的
+  宿主形状不等于新字段**：0.3.0 多出第三种菜单形状（TaskMenu 自绘）、macOS 的 `.backing`、portal 菜单
+  z-1100，它们都不在这四个字段里，分别归 `shared.ts` 的形状说明 / §2-V / §2-T。
 
 ### E. CSS 层叠与自定义属性陷阱（出现频率与代价最高的类别）
 
@@ -135,6 +167,9 @@ npm test                            # 真起宿主半侧，跑「写盘 → 重�
 | 读自己写过的值 = 回声 | 采样宿主令牌时要把插件自己的 `body{}` 表关掉，且按宿主代次缓存 | 同上 |
 | CSS Module 哈希类名 | 用形状 `[class*="_localName"]`（产物是 `<hash>_<local>`），禁止写死哈希；宿主改名就自然失效（= 保持宿主原样） | `[class*="_sidebarCol"]`、`[class*="_ioCard"]`、`[class*="_panel"]` |
 | 规范问题以规范为准 | `isolation:isolate` 造层叠上下文但**不**造 backdrop root；`clip-path`/`opacity<1`/`mask` 才造 | v0.3.9 判"行霜吞掉子层模糊"时以 MDN 列表为准 |
+| 宿主会重排 `<head>` 里的样式表 | 0.3.0 的 renderer 按自己拥有的集合 `insertBefore`，"我们的表在最后"不再是 append 的副产品（实测静态表落在 head 第 21 位、动态表在末尾）。当前**不承重**：把静态表挪到最后，1692 个元素 × 7 个属性的 computed 值 **0 变化**；但新增任何"同优先级靠顺序取胜"的规则前必须重量 | v0.6.9 |
+| 宿主令牌改名 | 插件写死的令牌名会静默失效：`--dsw-hovercard-bg` 在 0.3.0 已 0 命中，卡片改读 `--dsw-alias-hovercard-bg` —— 用 `var(新, var(旧, 字面量))` 链，两代宿主各取各的；改名后要在宿主产物里 grep 确认旧名真的没有了 | v0.6.9 |
+| `display:contents` 的行没有自己的盒子 | 行级样式（悬停带、分隔线、圆角）只能逐格画，还得补幻影 `::after` 格；轨道宽度靠手写 minmax 下限兜底，祖先一带 padding 就塌。行式表格改用**真实行盒 + 共享网格模板**：区域列用固定宽（per-row `max-content` 会让各行按自己的标签变宽、列错位），悬停/圆角画在行自己身上。另：`container-type` 元素不能在**自己的** `@container` 规则里给自己改样式，窄屏变量要写在后代行上 | v0.6.9 界面页区域卡片重做（用户报每行样式异常） |
 
 ### F. `backdrop-filter` 三宗罪
 
@@ -175,6 +210,12 @@ npm test                            # 真起宿主半侧，跑「写盘 → 重�
   危险行；这是已知取舍，不应作为缺陷修改。
 - **保持原样的豁免**：宿主刻意不透明的东西（安装对话框的 `fieldset[data-install-registry]`）要并入
   `applyExemptDefaults` 的钉组（含子树，因为自定义属性只向下传）。
+- **宿主给出契约就用契约，DOM 补丁按"标签"而不是按"位置"认**（v0.6.9）：设置导航图标原先靠
+  `cell.querySelector('span')` 找标签，0.3.0 的导航单元变成 `<span class=navIcon>{icon}</span>
+  <span class=navLabel>{label}</span>`，第一个 span 是图标（空文本）→ 补丁静默失效、入口退回齿轮。
+  现在优先注册 `settings.section.icon`（按 section id 寻址，宿主自己渲染；`slots.inject` 只在该 slot
+  **被声明**后才会跑回调，所以旧宿主上是空操作而不是抛错），DOM 补丁留作旧宿主的兜底并改成
+  "任一 span 的文本等于标签"。
 
 ### H. 计时与"窗口是否在绘制"
 
@@ -228,7 +269,7 @@ teardown 之后要有 `active` 闸门，防止已排队的回调把标记再写�
 ### K. 二进制、限额与文件路径
 
 - 上限集中在 `src/index.ts`：壁纸上传 100 MB、视频 2 GB、字体 100 MB、URL 拉取壁纸 25 MB /
-  视频 2 GB、Profile 20 个、轮换池 30 项、最近使用 10 项、缩略图 64 KB。**改上限要连 UI 文案一起改**。
+  视频 2 GB、Profile 20 个、轮换池 30 项、缩略图 64 KB；「最近使用」**不限条数**（v0.6.9 起，仍按来源去重）。**改上限要连 UI 文案一起改**。
 - 拒绝时必须把"原因 + 限额"一起回给 UI（只回"失败"会让超大壁纸看起来像静默无操作）。
 - MIME 要落盘并用于 `@font-face` 的 `format()`；视频走原生 HTTP + Range 流式；帧快照只用于预览。
 - 配置写入是原子（temp + rename）；这些文件**不在 generation restore 范围内**。
@@ -376,6 +417,46 @@ teardown 之后要有 `active` 闸门，防止已排队的回调把标记再写�
 - **指向自己存储之外的指针必须有失效态**：`srcPath` 可能被移动、删除，或所在卷未挂载（iCloud
   占位符同理）。`historySet` 要把 `ENOENT` 翻译成可读原因（`source missing`），`historyAlive`
   供 UI 提前灰掉，二者缺一就会出现"点了没反应"（§2-G 的反面：不是认领错，而是承诺了做不到的事）。
+- **服务端替客户端推进状态时，没有人来补副作用**（v0.6.9，用户报告"轮换到视频时壁纸没换"）。
+  `advanceRotationIfDue` 发生在 `read` 里：手动路径 `handleRotationSet` 靠**客户端**翻转媒体类型
+  并记历史，而这条路径上没有客户端，于是旧实现只落盘 `rotation` 字段 —— `read` 同时报出两个槽位的
+  URL、客户端继续画图片、装进槽位的视频字节闲置、这一步也不进「最近使用」。**检查路径**：任何
+  "服务端替客户端推进"的路径，先把客户端手动路径的副作用清单逐项列出来（媒体类型、槽位、快照、
+  取景、取色、历史、持久化），再问"这条路径上谁做每一项"；类型要跟着池项走（视频写
+  `backgroundType` / `videoMime` / `videoKey`，图片写回 `image` 并退役视频槽），历史按
+  `applied.kind` 分派记录器。合并写要放在历史锁里、基于**最新**配置（历史记录器自己会写配置）。
+- **删枚举值时，删掉的键不能读成漂移**（v0.6.9 删「动态生成」）：存量 `backgroundType` 里的
+  `mesh` / `shader` / `pattern` 明确归到 `image`（那类背景不落盘字节，用户看到的是自己上传的图片），
+  两半各写一条显式规则并断言；`generatedBg` / `regenerateOnReload` 进 `LEGACY_CONFIG_KEYS`，
+  否则旧客户端或旧档案写进来时会被报成 "declared in one half only?"——那条警告是给**半边声明**
+  用的，不是给"故意删掉"用的。
+  同批删除的分组文字描边（`strokes` 配置字段、`STROKE_RULE`、`applyStrokes` 一族）走的是同一条：
+  `strokes` 进 `LEGACY_CONFIG_KEYS`，smoke 断言"旧客户端/旧档案送来的 `strokes` 不落盘、不下发、
+  不报漂移"，并把 `strokes` 从 `LEGACY_CONFIG_KEYS` 里去掉验证它会红。
+- **总开关必须堵住每一条"重新激活"路径，而不只是绘制入口**（v0.6.9 的 `themeEnabled`）。
+  插件里有四条路径会把自定义皮肤重新注册 / 设为当前（开机恢复、延迟恢复定时器、1 秒看门狗、
+  `theme/change` 回调），外加 `watchThemeResets` 会重设明暗属性。只在 `applyWp` 开头加闸门，
+  下一秒就会被其中一条重新打开。**检查路径**：① 把闸门放在**漏斗**上 —— 这四条都要么经过
+  `registerCustom`、要么以"注册表里还有 `CUSTOM_ID`"为前提，所以只在这两处设闸即可；
+  ② 逐个 grep 会写宿主状态（皮肤偏好、`data-ds-dark-theme`、`<html>` 变量）的函数，各加一条；
+  ③ 真机量 **OFF 后 `<html>` 上还剩几个 `--dsh-any-*`**，期望是 0 —— 这一步顺手抓出了
+  `--dsh-any-op-menu-cordis`：它是手写的、不在 `OPACITY_VARS` 里，所以 `teardownWp` 的清理循环
+  从来没碰过它，连插件卸载都会留下。
+- **"关掉"要复用完整的 teardown，而不是另写一份"部分关闭"**：`applyWp` 在 OFF 时直接走
+  `teardownWp()` 后返回 —— 它已经是单向的全量复位（壁纸层、所有动态表、认领标记、内联补丁、
+  部件观察器），再写第二份必然漏项。
+- **静态表不能留：它不全是"改写令牌"**（v0.6.9，用户报告"关闭壁纸后设置等页面透明度未恢复"）。
+  第一版总开关故意保留了那张静态表，理由是"它只改写令牌、只认领类名，令牌撤掉后什么都不画"。
+  这个判断是错的：`SETTINGS_STYLE_RULE` 与 `TRAJECTORY_STYLE_RULE` 直接在**宿主元素上**把
+  `--dsw-alias-bg-layer-1/2/3` 重指到 `var(--dsh-any-*-layer-*)`，**没有回退**（自引用回退是循环，
+  §2-E 所以不能加）。变量被 teardown 撤掉后这些 `var()` 解析为空，层令牌在该子树上变成未设置，
+  对话框里靠继承取色的子表面就透明了 —— 变量"没了"恰恰是问题本身，规则必须跟着一起撤。
+  **检查路径**：① 判断"一张表在 X 状态下无害"前，逐条看它写的是**插件自己的变量**还是**宿主的
+  令牌**——后者在变量消失时不是"不画"，是"删掉了宿主的默认值"（§2-E 第一行）；② 真机量的
+  必须是目标表面**解析后的 `background-color`**，不是 `<html>` 上数变量：上一轮数到 0 个变量
+  就判了"干净"，而对话框仍是透明的；③ 静态表随开关重切（`setStaticStylesEnabled`），两条路径
+  都要接：用户点击，以及**开机首次读到 OFF 的配置**（表在 `apply` 里先于配置挂载，第一刀永远是
+  开着的）。
 
 ### L. 桌面壳交互（Windows）
 
@@ -393,6 +474,14 @@ teardown 之后要有 `active` 闸门，防止已排队的回调把标记再写�
 `data-windows-titlebar`（桌面壳）、`data-platform='darwin'`（宿主自己清 `.root` 底色、藏 `.fade`
 渐变）、移动端 `dsh-web-mobile` / DSHA（窄视口、`MOBILE_HEADER_RULE`、编辑器触摸手势）、
 以及"官方右侧栏 vs dsh-better-sidebar"两种面板归属。依赖某形态的功能必须**结构探测**，不要假设。
+
+`data-platform='darwin'` 在 0.3.0 多出三件事（v0.6.9）：侧栏在 macOS 上多一层
+`--dsw-specific-sidebar-tint`（`color-mix(… var(--dsw-specific-sidebar-fill) 97% …) 40%, transparent`）
+加两条 wash —— 「侧栏」滑块仍通过继承到达，但**上端被压到约 40%**；`MenuSurface` 在 macOS 多 portal
+一个 `.backing`（`position:fixed; z-index:-1; background: var(--dsw-alias-bg-base)`），是
+`--dsw-alias-bg-base` 的又一个消费者（§2-V）；macOS 桌面壳从 0.2.2-rc.1 起不再自动把控件排除出窗口
+拖拽区，覆盖可拖拽标题栏的自有浮层要在**可见盒子**上声明 `data-window-drag-exclude`（两个
+`.dab-overlay`；`.dab-toast` 没有交互控件，不需要）。三条都只在桌面壳出现，`dsh web` 量不到。
 
 ### N. 宿主皮肤注册与主题守护
 
@@ -421,7 +510,7 @@ teardown 之后要有 `active` 闸门，防止已排队的回调把标记再写�
   透明度可以无条件发，颜色必须等有条件（见 `applyWp` 注释）。
 - 到期轮换要在 `read` 里由服务端直接推进，首屏就是新壁纸，不做二次刷新（v0.2.5）。
 - 静态表在版本判定落地前是 `unknown` 版（DOM 仲裁），落地后整表替换 —— 两套不得同时存在于页面。
-- 页面直接读 `cfg` 的地方要订阅 `metaRev`，否则预设/导入/Profile 改完界面还显示旧值（v0.2.10）。
+- 页面直接读 `cfg` 的地方要订阅 `metaRev`，否则导入/Profile 改完界面还显示旧值（v0.2.10）。
 
 ### Q. 插件互不越界
 
@@ -430,7 +519,7 @@ teardown 之后要有 `active` 闸门，防止已排队的回调把标记再写�
 宁可放弃功能，也不可将宿主带崩 —— 这条也是 §C 不收窄门禁的另一个理由。
 **反向的越界同样要查**：本插件改的是令牌而不是 `background`，所以"不越界"不止是"不写别人的节点"，
 还包括"别人的表面吃了我们接管的令牌时会不会塌"——那一类记在 §2-V。
-**插件自己抛出去的东西会带走宿主**：五页都包在 `components/ErrorBoundary.tsx` 里
+**插件自己抛出去的东西会带走宿主**：四页都包在 `components/ErrorBoundary.tsx` 里
 （`ThemeSection.tsx` 用 `<ErrorBoundary t={t}>` 包住），新增页面/入口必须留在它内部；
 宿主扩展点（`sidebarRightTabs` / `slots.contribute`）的返回值要判空，注册不上就静默不注册，
 不要 throw。层级上本插件从不写第三方节点的 z-index，与其他插件的层级冲突只可能经由
@@ -449,7 +538,8 @@ release 标题与提交主题一致；issue 回复要带根因 + 验证数字 + 
 
 ### T. 层级阶梯与提层（插件写入 × 宿主自升层级 × 其他插件）
 
-宿主侧的 z-index 阶梯（0.2.1-rc.3 产物逐条核实；`overlayLayer` 一条在 0.2.0-rc.1 逐字节一致）：
+宿主侧的 z-index 阶梯（0.2.1-rc.3 产物逐条核实；`overlayLayer` 一条在 0.2.0-rc.1 逐字节一致；
+0.3.0-rc.2 的差异单列在表后）：
 
 | 层 | z | 位置 |
 |---|---|---|
@@ -463,6 +553,22 @@ release 标题与提交主题一致；issue 回复要带根因 + 验证数字 + 
 | 模态 root / backdrop | 1000 | |
 | toast、portal 模式 Tooltip | 1100 | body |
 | 插件自有设置 UI（toast 10001 / 遮罩 999999） | — | 自有节点，必须压过宿主全部模态 |
+
+**0.3.0-rc.2 的阶梯变化**（逐条核实；本插件的五处写入都仍然落在自己的区间里）：
+
+| 层 | 0.2.1-rc.3 | 0.3.0-rc.2 |
+|---|---|---|
+| portal 菜单 `.portal` / 子菜单 | 100 / 101 | **1100 / 1101**（已高于模态 1000） |
+| 就地菜单 `.list` / Tooltip 气泡 | 100 | 100（不变） |
+| dockkit 浮动（未停靠）面板 | — | **60** |
+| dockkit 停靠单元 / 面板、分隔条 | — | 10（全屏 40）、11 |
+| Cordis 面板 | — | **30** |
+| AppFrame 抽屉遮罩 / 抽屉侧栏列 | — | **70 / 71** |
+
+`HEADER_BAR_RULE` 的安全论证里"远低于 portal 100"那句要改读（portal 现在是 1100）；提层值 10 本身
+不变 —— 就地 `ui-schedule/TaskMenu`（`position:absolute; z-index:100`）仍在，行提层仍然需要。
+抽屉模式下宿主的 `.frame[data-sidebar-drawer] .sidebarCol{z-index:71}` 压过插件的
+`dab-part-blur-side{z-index:1}`，提层在那里失效 —— 方向是安全的那一侧。
 
 本插件对 z 的全部写入只有五处，安全论证各自成立：
 
@@ -513,6 +619,7 @@ release 标题与提交主题一致；issue 回复要带根因 + 验证数字 + 
 | 上传视频 | `recordVideoHistory` | ✅ |
 | 恢复历史项 | `touchHistory`（置顶重排） | ✅ |
 | 删除历史项 | `handleHistoryRemove` | ✅ |
+| 到期轮换（`read` 内服务端推进） | `recordImageHistoryFromSlot` / `recordVideoHistory`（按 `applied.kind` 分派，v0.6.9 补上） | ✅（随 `read` 的 `config` 返回） |
 
 
 ### V. 跨插件令牌所有权 —— 别的插件的表面也吃我们接管的令牌
@@ -522,6 +629,11 @@ release 标题与提交主题一致；issue 回复要带根因 + 验证数字 + 
 **根因模式**：我们不改 `background`，改的是**令牌**（`body{--dsw-alias-bg-base:var(--dsh-any-op-bg)!important}` 等，§2-A / §2-I）。凡是从这些宿主令牌取色的表面——**不管它属于宿主还是属于另一个插件**——都会跟着滑块变透明。第三方插件按"这个令牌恒不透明"的假设画的底板，在我们的默认值（`opacities.bg = 0`，全新安装什么都不画）下就什么都不画了。
 
 **实例（v0.4.2）**：dsh-better-display 的吸顶总结栏。它的四条车道（`Reader.module.css:13 / :17 / :558`）全部 `background:var(--dsw-alias-bg-base)`，还特意把 `backdrop-filter` 关掉（`:538`、`:546`）——因为它原本靠不透明底板遮住滚过去的正文。`--dsw-alias-bg-base` 正是「主界面」透明度接管的那个令牌 → 底板消失 → 总结栏文字与正文重叠。
+
+**宿主自己的新表面也算消费者**（v0.6.9）：0.3.0 的 `MenuSurface` 在 macOS 多 portal 一个 `.backing`
+（`position:fixed; z-index:-1; background: var(--dsw-alias-bg-base)`）到 `document.body` —— 它和壁纸层
+同为 body 级 `z-index:-1`，按树序画在壁纸**之后**。清点被接管令牌的消费者时，宿主自己新加的表面
+要和第三方插件的一起数。
 
 **检查路径**（新增/改动任何被接管的令牌，或接入任何会画表面的第三方插件）：
 
@@ -544,11 +656,13 @@ release 标题与提交主题一致；issue 回复要带根因 + 验证数字 + 
 
 | 你改了这个 | 必须同时检查 |
 |---|---|
-| 任何配置键（增/改名/改默认） | §2-A 五处 + `scripts/smoke.mjs` 断言 + `utils/presets.ts` 是否要带 + i18n 标签 + `ProfileAppearance`（要不要进 Profile） |
+| 任何配置键（增/改名/改默认） | §2-A 五处 + `scripts/smoke.mjs` 断言 + i18n 标签 + `ProfileAppearance`（要不要进 Profile） |
+| 删除一个功能 / 配置键 | §2-A 五处 + §2-K 末两条（存量值变成什么写成显式规则并断言；删掉的键进 `LEGACY_CONFIG_KEYS`）+ i18n 双语同步 + README 与 `example_img/` + 失去引用者的常量连根删（§2-D） |
 | 一条 CSS 规则（`wallpaper.ts` 常量） | `styles.ts` 里的**位置**（谁该赢）、优先级、`0` 与"未设置"两种取值各画出什么（§E 第 2 行） |
 | 认领 / 标记逻辑 | 单一持有者摘除、空态排除、portal 与就地两种形状、误认领邻居（dockkit / antd / 输入位）、teardown 能摘干净（§O） |
 | 磨砂（任何 `backdrop-filter`） | 是否压在宿主部件上（三宗罪）、模态撤隔离、`0` 的语义、宿主同名令牌是否被覆盖；磨砂列若带提层（`dab-part-blur-side`），overlay(z-20)/模态豁免（z-index 与 isolation 同进同退）/portal 层的次序要逐个核对（§2-F v0.4.2） |
 | 版本事实（新宿主） | §C 四处 + §D 三处 + `dshReleases` + README 兼容性段 |
+| 路由 / RPC 通道的注册（`apply` 里的 `webServer.register`） | §2-B 鉴权形状：两条形状都要能跑（smoke 第 8 段），`auth` 字段只加在新宿主上，每个表面维持它一直以来的策略 |
 | 被接管令牌的语义（`--dsw-alias-bg-base` / `-layer-*` / `--dsw-specific-*`），或新接入一个会画表面的第三方插件 | §2-V 十一条：grep 遍宿主**与已装第三方插件的产物表**找消费者、对方自带对策（glass）就排除、钉值钉在令牌上而不是 `background`、多条吸顶带合成一块（合并与否由 z 阶梯决定）、颜色跟主题只有密度钉死、磨砂能否压在它身上按 §2-F 逐个数、选择器每个名字都要 0 命中宿主才算数 |
 | 视频 / 媒体播放参数（速度、循环、静音、缩放） | §2-O 末条：策略集中在幂等的 `applyVideoPlayback`，每次 apply 调用；改动前先取消上一次排下的定时器（否则旧参数仍会触发）；定时器回调核对元素身份；teardown 取消定时器 |
 | 设置项的粒度（全局 ↔ 每个对象独立） | §2-K 末条：先定"身份"（路径 / id / 内容哈希）再定存储；身份缺失时必须有默认值而不是合成键；键裁定严于值裁定；映射要有条数上限并说明淘汰顺序 |

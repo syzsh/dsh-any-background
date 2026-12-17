@@ -1,7 +1,6 @@
 import { useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { ThemeSectionProps, ThemeStoreState, ProfileEntry, ScheduleConfig } from '../../types'
-import { BUILTIN_PRESETS } from '../../utils/presets'
 import { hslToRgb } from '../../utils/color'
 import { DownloadIcon, UploadIcon, CheckIcon, PlusIcon, SunIcon, MoonIcon, ClockIcon, EditIcon, TrashIcon } from '../icons'
 
@@ -10,9 +9,9 @@ const hexOf = (color: [number, number, number] | null): string =>
     ? ''
     : '#' + hslToRgb(color[0], color[1], color[2]).map(v => Math.round(v).toString(16).padStart(2, '0')).join('')
 
-// Same rule as the preset cards: a saved profile with no theme color gets a
-// transparent checker dot, not a check mark (a check mark there read as
-// "selected", which is not what the dot means).
+// A saved profile with no theme color gets a transparent checker dot, not a
+// check mark (a check mark there read as "selected", which is not what the
+// dot means).
 function ProfileDot({ entry }: { entry: ProfileEntry }) {
   const hex = hexOf(entry.config.color)
   return (
@@ -22,7 +21,7 @@ function ProfileDot({ entry }: { entry: ProfileEntry }) {
 }
 
 export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg: string, ok?: boolean) => void }) {
-  const { t, exportTheme, importTheme, saveProfile, applyProfile, updateProfile, profileIsDirty, deleteProfile, renameProfile, duplicateProfile, applyPreset, setSchedule, useStore } = p
+  const { t, exportTheme, importTheme, saveProfile, applyProfile, updateProfile, profileIsDirty, deleteProfile, renameProfile, duplicateProfile, setSchedule, useStore } = p
   // Field-level subscriptions: profile list, active id and schedule are the only
   // store fields this page renders — full-state subscription would re-render
   // the whole profile list on every unrelated store write (color, wallpaper…).
@@ -96,30 +95,9 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
   return (
     <>
 
-      {/* Built-in presets */}
+      {/* Saved profiles. (The built-in preset gallery that used to lead this page
+          was removed; a profile is now the only way to re-apply a look.) */}
       <section className="dab-card dab-rise" style={{ '--d': 0 } as CSSProperties}>
-        <div className="dab-swatch-title">{t('presetGalleryTitle')}</div>
-        <div className="dab-preset-grid">
-          {BUILTIN_PRESETS.map((ps, i) => {
-            const hex = hexOf(ps.appearance.color)
-            // A preset either shows its theme color or a transparent checker
-            // sample. The old fallback drew a CheckIcon for "no color", which
-            // read as "this preset is selected" — on the two presets that happen
-            // to ship color:null.
-            const dotClass = `dab-preset-dot${ps.dot === 'clear' ? ' is-clear' : ''}`
-            return (
-              <button key={ps.key} type="button" className="dab-preset" style={{ '--i': i } as CSSProperties} onClick={() => { applyPreset(ps.appearance); notify(t('presetApplied')) }}>
-                <span className={dotClass} style={hex ? { background: hex } : undefined} />
-                <span className="dab-preset-name">{t(`presetName_${ps.key}`)}</span>
-                <span className="dab-preset-desc">{t(`presetDesc_${ps.key}`)}</span>
-              </button>
-            )
-          })}
-        </div>
-      </section>
-
-      {/* Saved profiles */}
-      <section className="dab-card dab-rise" style={{ '--d': 2 } as CSSProperties}>
         <div className="dab-row-head">
           <div className="dab-swatch-title" style={{ marginBottom: 0 }}>{t('profilesTitle')}</div>
           <button type="button" className="dab-btn dab-btn-primary" onClick={() => setNameOpen(o => !o)}>
@@ -203,7 +181,7 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
       </section>
 
       {/* Day/night auto switch */}
-      <section className="dab-card dab-rise" style={{ '--d': 3 } as CSSProperties}>
+      <section className="dab-card dab-rise" style={{ '--d': 1 } as CSSProperties}>
         <div className="dab-row-head">
           <div className="dab-swatch-title" style={{ marginBottom: 0 }}>{t('scheduleTitle')}</div>
           <button type="button" className={`dab-toggle${schedule.enabled ? ' is-on' : ''}`} role="switch" aria-checked={schedule.enabled}
@@ -257,7 +235,7 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
 
       {/* Export / import */}
       <div className="dab-profile-grid">
-        <section className="dab-card dab-card-hover dab-rise" style={{ '--d': 4 } as CSSProperties}>
+        <section className="dab-card dab-card-hover dab-rise" style={{ '--d': 2 } as CSSProperties}>
           <div className="dab-profile-ico"><DownloadIcon size={17} /></div>
           <div className="dab-profile-title">{t('exportCardTitle')}</div>
           <div className="dab-profile-desc">{t('exportCardDesc')}</div>
@@ -266,7 +244,7 @@ export function ProfilePage({ p, notify }: { p: ThemeSectionProps; notify: (msg:
           </button>
         </section>
 
-        <section className="dab-card dab-card-hover dab-rise" style={{ '--d': 5 } as CSSProperties}>
+        <section className="dab-card dab-card-hover dab-rise" style={{ '--d': 3 } as CSSProperties}>
           <div className="dab-profile-ico"><UploadIcon size={17} /></div>
           <div className="dab-profile-title">{t('importCardTitle')}</div>
           <div className="dab-profile-desc">{t('importCardDesc')}</div>

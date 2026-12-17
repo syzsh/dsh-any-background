@@ -2,11 +2,10 @@ import { MENU_FILL_TOKEN, PANEL_SURFACES, BETTER_SIDEBAR_PANEL, COMPOSER_TAKEOVE
 import { hostAdapter } from './host-compat/capabilities'
 import { HEADER_POPOVER_ATTR } from './header-tag'
 import { watchDom } from './dom-watch'
-import { rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, rBl, rWop, rOps, rSop, rStrokes, rColor, rHasColor, rBlurs, rBgMode, rChatTextOpacity, rTrajectoryOpacity, rPanelOpacity, rProducedOpacity, rHeaderOpacity, rHeaderBarOpacity, rCaptionInk, rProtectThirdParty, rScheme, rColorScheme, rSchemeOverride, cfg, setWpUrl, rBgDark, setBgDark, disposeVideoObjectUrl, rVideoPref } from './state'
-import type { BackgroundType, GeneratedBgParams, PartOpacities, PartBlurs, StrokeConfig } from './types'
+import { rWp, rWpImage, rWpVideo, rBgState, rVideoBgState, rBl, rWop, rOps, rSop, rColor, rHasColor, rBlurs, rBgMode, rChatTextOpacity, rTrajectoryOpacity, rPanelOpacity, rProducedOpacity, rHeaderOpacity, rHeaderBarOpacity, rCaptionInk, rProtectThirdParty, rScheme, rColorScheme, rSchemeOverride, cfg, rBgDark, setBgDark, disposeVideoObjectUrl, rVideoPref, rThemeEnabled } from './state'
+import type { PartOpacities, PartBlurs } from './types'
 import { genTokens, toRgba, extractWallpaperColor, analyzeFrameDark } from './utils/color'
 import { loadImage } from './utils/image'
-import { createDynamicBackground, defaultParamsFor } from './utils/bg-generators'
 
 let wpEl: HTMLDivElement | null = null
 let videoEl: HTMLVideoElement | null = null
@@ -22,31 +21,7 @@ function cancelVideoRestart(): void {
   }
 }
 let appliedTokenNames: string[] = []
-let wpController: { canvas: HTMLCanvasElement; stop: () => void; pause?: () => void; resume?: () => void; snapshot: () => string } | null = null
-let snapshotListener: (() => void) | null = null
 let tokenStyleEl: HTMLStyleElement | null = null
-
-/** Pause the live generated background's animation loop (session-only). */
-export function pauseGeneratedBg(): void { wpController?.pause?.() }
-
-/** Resume the live generated background's animation loop. */
-export function resumeGeneratedBg(): void { wpController?.resume?.() }
-
-function clearDynamicBg(): void {
-  wpController?.stop()
-  wpController?.canvas.remove()
-  wpController = null
-}
-
-/** Register a callback fired once a generated snapshot is ready (so the caller
- *  can re-sync the settings preview / store). Returns an unsubscribe: HMR
- *  re-runs apply and would otherwise leave the previous apply's closure as the
- *  live listener (a stale this-session callback invoked by a lingering
- *  controller). */
-export function onGeneratedSnapshot(cb: () => void): () => void {
-  snapshotListener = cb
-  return () => { if (snapshotListener === cb) snapshotListener = null }
-}
 
 function ensureTokenStyle(): HTMLStyleElement {
   if (tokenStyleEl?.isConnected) return tokenStyleEl
@@ -333,8 +308,8 @@ function applyCustomTokensNow(ops: PartOpacities): void {
 // third-party confirm dialog does exactly that (an antd `Modal` carries
 // `role="dialog"`, `aria-modal="true"` AND `aria-labelledby` pointing at its
 // title). Claimed by mistake, it inherits the settings surface + blur + layer
-// re-scope + settings text stroke — which reads as a mis-adapted dialog with a
-// shifted button label rather than as the plugin's own look.
+// re-scope — which reads as a mis-adapted dialog with a shifted button label
+// rather than as the plugin's own look.
 // The discriminator is the hashed `_panel` class: SettingsRoot.tsx renders
 // `<div className={css.panel} role="dialog" aria-modal="true"
 // aria-labelledby={titleId}>` identically on 0.1.5-rc.2 / 0.1.6-alpha.2 /
@@ -1206,10 +1181,10 @@ export const PANEL_TOKEN_RULE =
 // guaranteed-invalid value, and every menu background reading it goes fully
 // transparent. Literals cannot cycle; when no color resolves we emit nothing and
 // the surface keeps the re-scoped value instead.
-/** The header dropdown surfaces, spelled ONCE. Three rules consume this set (the
- *  static blur rule, the dynamic token rule and the stroke group), and every one
- *  of them drifting by a single attribute re-introduces the bug where a header
- *  menu keeps the card slider's look instead of its own.
+/** The header dropdown surfaces, spelled ONCE. Two rules consume this set (the
+ *  static blur rule and the dynamic token rule), and either of them drifting by
+ *  a single attribute re-introduces the bug where a header menu keeps the card
+ *  slider's look instead of its own.
  *
  *  Strategy 1 is the runtime tag (`header-tag.ts`); strategies 2 are class-shape
  *  fallbacks for the first paint before the tag observer runs. */
@@ -1286,16 +1261,15 @@ export function headerPopoverRule(): string {
 // NO declaration at all, so the element keeps the re-scoped value instead of
 // going transparent.
 //
-// Only the parts that cannot go invalid stay static: the blur/stroke resets.
+// Only the parts that cannot go invalid stay static: the blur resets.
 export function exemptDefaultRule(): string {
   return '[role="dialog"][aria-modal="true"]:not([aria-labelledby]){' +
     'backdrop-filter:none;-webkit-backdrop-filter:none}' +
-    // Session row menus (approximated by their destructive row): no plugin blur,
-    // no plugin stroke. Its surface color is restored dynamically too. The frost is
-    // cleared through the release's own menu arm — on a MenuSurface host
-    // `backdrop-filter:none` on the element would leave the child layer frosted.
-    `[role="menu"]:has([class*="_danger"]){${hostAdapter().menus.frostDecl('none')};` +
-    '-webkit-text-stroke-width:0}'
+    // Session row menus (approximated by their destructive row): no plugin blur.
+    // Its surface color is restored dynamically too. The frost is cleared through
+    // the release's own menu arm — on a MenuSurface host `backdrop-filter:none`
+    // on the element would leave the child layer frosted.
+    `[role="menu"]:has([class*="_danger"]){${hostAdapter().menus.frostDecl('none')}}`
 }
 
 /** Selector the dynamic header token rule targets — the same set as the static
@@ -1804,9 +1778,15 @@ export const PRODUCED_RULE =
   // ── Hover preview window [style*="--dsh-hover-preview-fade"] ───────────────
   // See the frost list above for why this is the marker. Two surfaces live under
   // that one attribute, and they do NOT paint from the same place:
-  //   · the plain card — `.card` in HoverCard.module.css — keeps its component
-  //     literal `--dsw-hovercard-bg: #2C2C2E` (dark in BOTH themes by the host's
-  //     own choice), so mixing on that token fades the color the host uses.
+  //   · the plain card — `.card` in HoverCard.module.css — painted from its own
+  //     component literal `--dsw-hovercard-bg: #2C2C2E` (dark in BOTH themes by
+  //     the host's own choice) through 0.2.1, and from the THEME token
+  //     `--dsw-alias-hovercard-bg` from 0.3.0 on, where the literal no longer
+  //     exists anywhere in the host. The chain below reads the theme token
+  //     first and the old literal second, so one declaration follows whichever
+  //     host is under it instead of freezing the 0.2.1 color on a host whose
+  //     theme owns it now; `#2c2c2e` is the value both names carry today and
+  //     stays only as the last resort.
   //   · the `preview` variant (`.preview`, what ChangedFiles opens) repaints from
   //     --dsw-alias-bg-layer-1, i.e. the THEME surface, and never redefines the
   //     literal. Mixing on --dsw-hovercard-bg there would replace a light themed
@@ -1817,7 +1797,7 @@ export const PRODUCED_RULE =
   // yet; it is the card-slider remapped token there, which is the pre-existing host
   // look, not a second alpha.
   '[style*="--dsh-hover-preview-fade"]{' +
-  'background-color:color-mix(in srgb,var(--dsw-hovercard-bg,#2c2c2e) var(--dsh-any-prod-pct,100%),transparent)!important}' +
+  'background-color:color-mix(in srgb,var(--dsw-alias-hovercard-bg,var(--dsw-hovercard-bg,#2c2c2e)) var(--dsh-any-prod-pct,100%),transparent)!important}' +
   '[style*="--dsh-hover-preview-fade"][class*="_preview"]{' +
   'background-color:var(--dsh-any-prod-layer-1,var(--dsw-alias-bg-layer-1,transparent))!important}' +
   // ── SearchBlock [data-search] ─────────────────────────────────────────────
@@ -1838,230 +1818,6 @@ export const PRODUCED_RULE =
   '[class*="_ioCard"]{' +
   'background-color:color-mix(in srgb,var(--dsw-alias-markdown-code-block,transparent) var(--dsh-any-prod-pct,100%),transparent)!important}' +
   '}'
-
-// ── Per-part text stroke (-webkit-text-stroke) ────────────────────────────────
-// Same surface groups as the blur sliders (issue #16). Values ride two root
-// CSS variables per group — width and resolved color — so a slider drag only
-// rewrites variables while the (static) rules below never change. paint-order
-// MUST accompany every stroke declaration: without it the stroke paints over
-// the glyph and thins the characters.
-//
-// The two homepage columns (bg / sidebar groups) are discovered structurally
-// (see discoverParts) and carry the stroke INLINE from applyStrokes instead of
-// a static selector. Every other group binds to the same stable selectors the
-// blur rules already proved:
-//   settings   → the settings dialog (SETTINGS_PANEL_SEL)
-//   card       → the popover/menu surface set (popoverBlurRule's selectors)
-//   input      → composer card + cordis panel (inputBlurRule's markers), the
-//                seat takeover cards beside the capsule, and the native editors
-//                inside them (form controls do not inherit text properties from
-//                their container)
-//   chat       → the conversation message column ([data-chat-flow])
-//   trajectory → the trajectory view root
-//   produced   → code blocks / banners / inline code chips / composer chips.
-//                Being a DIRECT rule it also shields those surfaces from the
-//                inherited chat stroke — with produced width 0 the reset is
-//                exactly the exemption shiki multi-color text needs.
-//   panel      → the host's own right Sidebar column (the dsh-better-sidebar
-//                workbench sits in the produced group above, since 0.3.2)
-//
-// Global exemptions: SVG glyphs (host icons are paths, but paint-order is
-// inherited and would subtly alter stroked-and-filled icon rendering) and
-// ::placeholder text (italic hint text must stay unstroked).
-
-export const STROKE_RULE = [
-  // settings
-  `${SETTINGS_PANEL_SEL}{-webkit-text-stroke:var(--dsh-any-stroke-settings-w,0px) var(--dsh-any-stroke-settings-c,transparent);paint-order:stroke fill}`,
-  // card / popovers — selector set mirrors popoverBlurRule, `[data-menu-material]`
-  // included so the `role="group"` model pane is stroked like the menus beside it
-  `[role="menu"]:not([data-dockkit-tab-menu]),[data-menu-material]:not([data-dockkit-tab-menu]),[role="listbox"],body>[role="tree"],body>[role="dialog"]:not([aria-modal="true"])` +
-  `{-webkit-text-stroke:var(--dsh-any-stroke-card-w,0px) var(--dsh-any-stroke-card-c,transparent);paint-order:stroke fill}`,
-  // input / controls — native editors need their own declaration
-  `[data-composer-card],[data-cordis-panel],` +
-  `[data-composer-card] textarea,[data-composer-card] input,[data-composer-card] [contenteditable],` +
-  `[data-cordis-panel] input,[data-cordis-panel] textarea,` +
-  // the seat takeover cards belong to this slider too (see inputBlurRule)
-  `${COMPOSER_TAKEOVER_CARD},${COMPOSER_TAKEOVER_EDITOR}` +
-  `{-webkit-text-stroke:var(--dsh-any-stroke-input-w,0px) var(--dsh-any-stroke-input-c,transparent);paint-order:stroke fill}`,
-  // session header bar (its title, actions and view tabs inherit from the row)
-  `.${HEADER_BAR_CLASS}{-webkit-text-stroke:var(--dsh-any-stroke-headerBar-w,0px) var(--dsh-any-stroke-headerBar-c,transparent);paint-order:stroke fill}`,
-  // chat message column
-  `[data-chat-flow]{-webkit-text-stroke:var(--dsh-any-stroke-chat-w,0px) var(--dsh-any-stroke-chat-c,transparent);paint-order:stroke fill}`,
-  // trajectory view
-  `[data-conversation-composer-overlay]{-webkit-text-stroke:var(--dsh-any-stroke-trajectory-w,0px) var(--dsh-any-stroke-trajectory-c,transparent);paint-order:stroke fill}`,
-  // produced / artifact text — direct rule doubles as the chat-inheritance shield;
-  // also covers changed-files card, tool-call terminal, file-read block and
-  // context-injection notice (all "produced/highlight" surfaces).
-  // SearchBlock [data-search] and WebBlock [data-web] join the same group:
-  // they share the --dsw-alias-markdown-code-block surface and appear inline
-  // in the conversation column, so they inherit the chat stroke without this
-  // direct exemption, just like the other produced surfaces.
-  // The expanded IN/OUT card joins by CSS-Module class shape ([class*="_ioCard"],
-  // see PRODUCED_RULE) — same surface, same exemption.
-  // [data-diff] / [data-inspect] / [data-turn-trigger] join with the same PRODUCED_RULE
-  // group: without a direct rule here their text would keep inheriting the chat
-  // stroke while every other produced surface obeyed its own slider.
-  `[data-code-block-content] pre,[data-code-block-content],[data-code-block-banner],[data-composer-chip],:not(pre)>code,` +
-  `[data-changed-files],[data-terminal],[data-read],[data-diff],[data-inspect],[data-turn-trigger],[data-context-injection-body],[data-search],[data-web],[class*="_ioCard"],[style*="--dsh-hover-preview-fade"]` +
-  // The workbench joined this group with 0.3.2 (PRODUCED_RULE), so its text does
-  // too — otherwise the produced stroke would cover every artifact except the one
-  // that opens them.
-  `,${BETTER_SIDEBAR_PANEL}` +
-  `{-webkit-text-stroke:var(--dsh-any-stroke-produced-w,0px) var(--dsh-any-stroke-produced-c,transparent);paint-order:stroke fill}`,
-  // the host's own right Sidebar column
-  `${PANEL_SURFACES}{-webkit-text-stroke:var(--dsh-any-stroke-panel-w,0px) var(--dsh-any-stroke-panel-c,transparent);paint-order:stroke fill}`,
-  // header popovers — the same surfaces as headerPopoverRule, unpadded: a
-  // stroke never competed with the card group's backdrop-filter, so raising
-  // specificity here would change which group wins and is not ours to decide.
-  `${HEADER_SURFACES.join(',')}` +
-  `{-webkit-text-stroke:var(--dsh-any-stroke-header-w,0px) var(--dsh-any-stroke-header-c,transparent);paint-order:stroke fill}`,
-  // exemptions
-  // Turn status / progress chrome — never owned by the "conversation text
-  // frame" (chat) stroke group, because `-webkit-text-stroke` is INHERITED: a rule
-  // on [data-chat-flow] reaches straight into these rows, and on every host
-  // generation that damage is not cosmetic.
-  //
-  // One selector per shape actually observed, so all generations are covered
-  // without a version check — an attribute a release does not emit simply matches
-  // nothing:
-  //   · [role="status"] — 0.1.5/0.1.6 render the live line as a bare
-  //     `.turnStatus` div under [data-chat-flow] (ChatView.module.css: brand-blue
-  //     gradient + background-clip:text + -webkit-text-fill-color:transparent).
-  //     This is the reported 0.1.6 regression. It also covers the hidden live
-  //     announcement 0.1.7 emits for a11y, and the retry/error status rows.
-  //   · [data-turn-process] — the turn-process disclosure row (0.1.6 and 0.1.7
-  //     TurnProcessNodeView). Its label is elapsed-time / activity chrome
-  //     ("深度求索中，用时40秒", "已搜索代码并协调子任务"), not conversation prose.
-  //   · [style*="--dsh-text-shimmer-spread"] / [data-text-shimmer] — the TextShimmer
-  //     primitive as 0.1.7 shipped it: it published that custom property INLINE on
-  //     the clipped element, so the substring match finds every instance whatever
-  //     the hashed class name is, and the semantic attribute marks exactly the
-  //     moments the gradient exists. Here the stroke is destructive: the glyphs are
-  //     painted by their own clipped gradient with a transparent fill, so a stroke
-  //     repaints them as one flat stroke-coloured blob and the shimmer disappears.
-  //   · [data-shimmer] — the SAME primitive, rewritten at 0.2.0-rc.1 (the old
-  //     attribute and the `--dsh-text-shimmer-spread` property are both gone from
-  //     that tag). Its paint moved off the text onto an absolutely-positioned
-  //     overlay (`.decoration` / `.sweep` / `.highlight`), so the failure mode
-  //     changed rather than disappeared: the real glyphs keep their own color, but
-  //     the inherited stroke lands on BOTH of the two stacked copies of the string,
-  //     outlining the sweeping one too. One rule on the root is enough here — the
-  //     attribute sits on the wrapper and the stroke reset inherits down into the
-  //     overlay subtree.
-  //
-  // `paint-order:normal` rides along for the same reason it does on `svg` below:
-  // it is inherited too, and a stray `stroke fill` would reorder the fill.
-  `[data-chat-flow] [role="status"],` +
-  `[data-chat-flow] [data-turn-process],` +
-  `[data-chat-flow] [data-text-shimmer],` +
-  `[data-chat-flow] [data-shimmer],` +
-  `[data-chat-flow] [style*="--dsh-text-shimmer-spread"]` +
-  `{-webkit-text-stroke-width:0!important;paint-order:normal!important}`,
-  `svg{-webkit-text-stroke-width:0!important;paint-order:normal!important}`,
-  `::placeholder{-webkit-text-stroke-width:0!important}`,
-].join('')
-
-/** Groups whose stroke lands on the structurally-discovered columns (inline),
- *  versus every group served by the static STROKE_RULE selectors. */
-const STROKE_INLINE_GROUPS = ['bg', 'sidebar'] as const
-type StrokeGroup = keyof PartBlurs
-const STROKE_VAR_GROUPS: StrokeGroup[] = ['card', 'settings', 'chat', 'trajectory', 'input', 'panel', 'produced', 'header', 'headerBar']
-
-/** Resolve one group's stroke color key into a concrete CSS color.
- *  'auto' contrasts the FONT direction (white fonts → black stroke and vice
- *  versa — mirrors the label flip in applyCustomTokensNow); 'theme' follows
- *  the live palette's brand primary (picked color → generated palette, else
- *  the host's own resolved token). */
-function strokeColor(s: StrokeConfig): string {
-  switch (s.color) {
-    case 'gray': return '#808080'
-    case 'black': return '#000'
-    case 'white': return '#fff'
-    case 'custom': return s.customColor
-    case 'theme': {
-      if (rHasColor() || rSchemeOverride() !== 'auto') {
-        const [h, sa, l] = rColor()
-        return genTokens(h, sa, l, rColorScheme()).tokens['--dsw-alias-brand-primary'] ?? '#808080'
-      }
-      if (typeof getComputedStyle !== 'undefined') {
-        const v = getComputedStyle(document.documentElement).getPropertyValue('--dsw-alias-brand-primary').trim()
-        if (v !== '') return v
-      }
-      return '#808080'
-    }
-    case 'auto':
-    default: {
-      // Font direction, same derivation order as applyCustomTokensNow: picked
-      // color's palette direction, then a forced scheme, then the wallpaper
-      // brightness verdict; light fonts (unknown) default to a white stroke.
-      let fontDark: boolean
-      if (rHasColor()) fontDark = rColorScheme() === 'dark'
-      else if (rSchemeOverride() !== 'auto') fontDark = rScheme() === 'dark'
-      else if (rBgDark() !== null) fontDark = rBgDark() === true
-      else fontDark = false
-      return fontDark ? '#000' : '#fff'
-    }
-  }
-}
-
-/** Write every group's stroke width/color variables + the two column strokes.
- *  Called from applyWp so palette/verdict changes re-derive 'auto'/'theme'. */
-/** Write (or clear) one column's inline text stroke. The stroke rides inline
- *  styles and is fully removed at width 0 so nothing lingers after the slider
- *  resets. */
-function applyInlineStroke(el: HTMLElement, s: StrokeConfig): void {
-  if (s.width > 0) {
-    el.style.setProperty('-webkit-text-stroke', `${s.width}px ${strokeColor(s)}`)
-    el.style.setProperty('paint-order', 'stroke fill')
-  } else {
-    el.style.removeProperty('-webkit-text-stroke')
-    el.style.removeProperty('paint-order')
-  }
-}
-
-export function applyStrokes(): void {
-  const strokes = rStrokes()
-  const root = document.documentElement
-  for (const g of STROKE_VAR_GROUPS) {
-    const s = strokes[g]
-    root.style.setProperty(`--dsh-any-stroke-${g}-w`, `${s.width}px`)
-    root.style.setProperty(`--dsh-any-stroke-${g}-c`, strokeColor(s))
-  }
-  // Columns are dynamically discovered; the var groups above ride CSS
-  // variables, the two column groups ride inline styles.
-  discoverParts()
-  for (const g of STROKE_INLINE_GROUPS) {
-    const el = g === 'bg' ? centerEl : sidebarEl
-    if (el !== null) applyInlineStroke(el, strokes[g])
-  }
-}
-
-/** Live per-group stroke update during slider drag (no full re-apply). */
-export function setPartStroke(part: StrokeGroup, s: StrokeConfig): void {
-  if (STROKE_VAR_GROUPS.includes(part)) {
-    document.documentElement.style.setProperty(`--dsh-any-stroke-${part}-w`, `${s.width}px`)
-    document.documentElement.style.setProperty(`--dsh-any-stroke-${part}-c`, strokeColor(s))
-    return
-  }
-  discoverParts()
-  const el = part === 'bg' ? centerEl : sidebarEl
-  if (el === null) return
-  applyInlineStroke(el, s)
-}
-
-/** Teardown only: drop every stroke variable and column inline stroke. */
-function removeStrokes(): void {
-  const root = document.documentElement
-  for (const g of [...STROKE_VAR_GROUPS, ...STROKE_INLINE_GROUPS]) {
-    root.style.removeProperty(`--dsh-any-stroke-${g}-w`)
-    root.style.removeProperty(`--dsh-any-stroke-${g}-c`)
-  }
-  for (const el of [centerEl, sidebarEl]) {
-    if (el === null) continue
-    el.style.removeProperty('-webkit-text-stroke')
-    el.style.removeProperty('paint-order')
-  }
-}
 
 // ── Custom interface font ─────────────────────────────────────────────────────
 // One font file owns a server-side slot served from /dsh-any-background/font.
@@ -2331,92 +2087,6 @@ export function applyThemeColor(force = false): void {
   } else {
     applyWp()
   }
-}
-
-/** Switch the background source type. For generated types a new live canvas is
- *  attached to the wallpaper layer and a snapshot is kept for the store/preview. */
-export function setBackgroundType(type: BackgroundType): void {
-  cfg.backgroundType = type
-  if (type === 'image') {
-    // Restore the retained image upload and drop the generated brightness verdict.
-    clearDynamicBg()
-    setBgDark(null)
-    setWpUrl(rWpImage())
-    applyThemeColor()
-    return
-  }
-  if (type === 'video') {
-    // Restore the retained video upload; the frame snapshot stays the preview URL.
-    clearDynamicBg()
-    setBgDark(null)
-    setWpUrl(null)
-    applyThemeColor()
-    return
-  }
-  // Keep existing params for this generated type so sub-type switches preserve adjustments.
-  if (!cfg.generatedBg || cfg.generatedBg.type !== type) {
-    cfg.generatedBg = defaultParamsFor(type)
-  }
-  applyGeneratedBg(cfg.generatedBg)
-}
-
-function randomSeed(): number {
-  return Math.floor(Math.random() * 0x7fffffff)
-}
-
-/** Regenerate the current generated background with a new visual seed while
- *  preserving the user's scale/intensity/speed/density/preset choices. */
-export function regenerateGeneratedBg(): void {
-  const params = cfg.generatedBg
-  // 'video' also carries a generatedBg-less slot: bailing here keeps this from
-  // racing applyWp's video branch (it would clear the player's state while the
-  // video branch is setting it up).
-  if (!params || cfg.backgroundType === 'image' || cfg.backgroundType === 'video') return
-  cfg.generatedBg = { ...params, seed: randomSeed() }
-  applyGeneratedBg(cfg.generatedBg)
-}
-
-/** Update a generated background's parameters and re-render. */
-export function updateGeneratedBg(params: GeneratedBgParams): void {
-  cfg.backgroundType = params.type
-  cfg.generatedBg = params
-  applyGeneratedBg(params)
-}
-
-function applyGeneratedBg(params: GeneratedBgParams): void {
-  clearDynamicBg()
-  clearVideoEl()
-  ensureWpContainer()
-  wpController = createDynamicBackground(params)
-  if (wpEl) {
-    wpEl.style.backgroundImage = 'none'
-    wpEl.appendChild(wpController.canvas)
-  }
-  // The canvas paints its first frame on the next animation tick; only then is
-  // the snapshot meaningful. Do NOT refresh the palette here — generated
-  // backgrounds must not overwrite the user's picked theme color.
-  requestAnimationFrame(() => {
-    // Two guards, because clearDynamicBg() stops the OLD controller without
-    // cancelling its already-scheduled rAF: a rapid regenerate (or a type
-    // switch) leaves a stale callback whose `wpController` read is the NEW one.
-    // Snapshotting through the captured `controller` and re-checking identity
-    // after keeps a dead background's frame from overwriting the live URL.
-    const controller = wpController
-    if (controller === null) return
-    const frame = controller.snapshot()
-    if (wpController !== controller) return
-    setWpUrl(frame)
-    applyWp()
-    snapshotListener?.()
-    // One-shot brightness verdict from the captured frame to flip font
-    // direction; never runs in the animation loop.
-    setBgDark(null)
-    void analyzeFrameDark(frame).then(dark => {
-      if (dark === null || wpController !== controller) return
-      applyVerdict(dark)
-      applyCustomTokens(rOps())
-    })
-  })
 }
 
 // ── Per-part interface blur ───────────────────────────────────────────────────
@@ -3177,6 +2847,10 @@ export function watchThemeResets(): () => void {
   if (themeObserver !== null || typeof MutationObserver === 'undefined') return () => undefined
   themeObserver = new MutationObserver(() => {
     if (document.body.getAttribute('data-ds-dark-theme') === 'dsh-any-background') return
+    // The master switch gates this too: with the theme off the host is
+    // welcome to its own scheme attribute, and re-asserting ours would be the
+    // one write that leaks past applyWp's teardown gate.
+    if (!rThemeEnabled()) return
     if (!(rHasColor() || rBgDark() !== null || rSchemeOverride() !== 'auto')) return
     if (themeRaf !== 0) return
     themeRaf = requestAnimationFrame(() => {
@@ -3288,21 +2962,19 @@ export function watchWallpaperDragQuality(): () => void {
 }
 
 // ── Wallpaper brightness verdict ─────────────────────────────────────────────
-// Image/video wallpapers get the same one-shot brightness verdict generated
-// backgrounds analyze from their captured frame: decoded once per URL (cached),
-// it drives the label direction and the auto scheme, so a light wallpaper gets
-// dark fonts even when no theme color is picked and the host preference is dark.
+// Decoded once per URL (cached), the verdict drives the label direction and the
+// auto scheme, so a light wallpaper gets dark fonts even when no theme color is
+// picked and the host preference is dark.
 let wpVerdict: { url: string; dark: boolean } | null = null
 let verdictListener: (() => void) | null = null
 // Monotonic guard for the async frame analysis: a stale result (the wallpaper
 // changed while the frame was decoding) must never overwrite the current
-// verdict. applyGeneratedBg guards with its own controller comparison; the
-// image/video path needs the same protection.
+// verdict.
 let verdictGen = 0
 
 /** Register a callback fired when the background brightness verdict CHANGES
- *  (a new wallpaper was analyzed, a generated bg regenerated), so the skin can
- *  be re-registered through the host theme service. */
+ *  (a new wallpaper was analyzed), so the skin can be re-registered through the
+ *  host theme service. */
 export function onVerdictApplied(cb: () => void): () => void {
   verdictListener = cb
   return () => { if (verdictListener === cb) verdictListener = null }
@@ -3327,7 +2999,6 @@ function updateWpVerdict(url: string | null): void {
 }
 
 function applyImageWp(url: string): void {
-  clearDynamicBg()
   clearVideoEl()
   ensureWpContainer()
   const bg = rBgState()
@@ -3499,7 +3170,6 @@ function applyVideoPlayback(el: HTMLVideoElement): void {
 }
 
 function applyVideoWp(url: string): void {
-  clearDynamicBg()
   ensureWpContainer()
   if (wpEl!.style.backgroundImage !== 'none') wpEl!.style.backgroundImage = 'none'
   if (videoEl === null || !videoEl.isConnected) {
@@ -3560,6 +3230,20 @@ function applyWpEffects(): void {
 }
 
 export function applyWp(): void {
+  // Master switch OFF: tear everything down and hand the host its own look.
+  // `teardownWp` is the single full reset (wallpaper layer, every dynamic
+  // sheet, the claimed tags, inline patches, the parts watcher). The static
+  // sheet is cut down to nothing separately, by `setStaticStylesEnabled` — it
+  // is NOT safe to leave mounted here: two of its rules re-scope host layer
+  // tokens with no fallback, which with the variables removed leaves the
+  // settings dialog transparent (see the note in host-compat/styles.ts).
+  // Runs on EVERY apply, so any path that reaches here (boot restore, a
+  // slider drag, a rotation step, the deferred restore timers) lands on the
+  // torn-down state rather than re-painting a disabled theme.
+  if (!rThemeEnabled()) {
+    teardownWp()
+    return
+  }
   const url = rWp()
   if (cfg.backgroundType === 'video') {
     // The frame snapshot (rWp's video branch) is preview-only; the layer plays
@@ -3568,7 +3252,6 @@ export function applyWp(): void {
     if (vurl) {
       applyVideoWp(vurl)
     } else {
-      clearDynamicBg()
       clearVideoEl()
       wpEl?.remove(); wpEl = null
       // An empty video slot must not keep the previous wallpaper's brightness
@@ -3578,22 +3261,10 @@ export function applyWp(): void {
       wpVerdict = null
       setBgDark(null)
     }
-  } else if (cfg.backgroundType !== 'image' && cfg.generatedBg) {
-    // Recreate the live canvas from saved params if one is not active yet
-    // (boot or after import).
-    clearVideoEl()
-    if (!wpController) {
-      applyGeneratedBg(cfg.generatedBg)
-      return
-    }
-    ensureWpContainer()
-    if (wpController.canvas.parentElement !== wpEl) wpEl!.appendChild(wpController.canvas)
-    applyWpEffects()
   } else if (url) {
     applyImageWp(url)
   } else {
     // No background: tear down the layer but keep tokens/blur intact.
-    clearDynamicBg()
     clearVideoEl()
     wpEl?.remove(); wpEl = null
     wpVerdict = null
@@ -3627,13 +3298,9 @@ export function applyWp(): void {
   // caption-band and view-card passes) are reached from applyPartBlurs just
   // below — spelling them out here too made every applyWp run each pass twice.
   applyPartBlurs(rBlurs())
-  // Strokes re-derive here so 'auto'/'theme' colors follow palette and
-  // wallpaper-verdict changes (applyWp runs on every theme/color re-apply).
-  applyStrokes()
 }
 
 export function teardownWp(): void {
-  clearDynamicBg()
   clearVideoEl()
   disposeVideoObjectUrl()
   setBgDark(null)
@@ -3691,13 +3358,17 @@ export function teardownWp(): void {
   exemptStyleEl?.remove(); exemptStyleEl = null
   readerStyleEl?.remove(); readerStyleEl = null
   for (const v of Object.values(OPACITY_VARS)) document.documentElement.style.removeProperty(v)
+  // Written by hand rather than through OPACITY_VARS (it is the Cordis panel
+  // menu's own alpha, derived from the input slider), so the loop above never
+  // reached it — and it outlived even a plugin unload. Surfaced by the master
+  // switch's live check (one --dsh-any-* variable still on <html> after OFF).
+  document.documentElement.style.removeProperty('--dsh-any-op-menu-cordis')
   baseTokenKey = ''
   lastBgKey = ''
   if (tokensRaf !== null) { cancelAnimationFrame(tokensRaf); tokensRaf = null }
   pendingOps = null
   tableFixStyleEl?.remove(); tableFixStyleEl = null
   partBlurStyleEl?.remove(); partBlurStyleEl = null
-  removeStrokes()
   removeFontFace()
   // Drop the low-res drag cache and the drag flag: a teardown mid-drag leaves
   // the disposer's reset path short-circuited (!wpEl), and dragLow stuck true

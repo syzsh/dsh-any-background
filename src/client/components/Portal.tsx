@@ -10,6 +10,13 @@ import { createPortal } from 'react-dom'
  * captured by that transformed ancestor and shift with the sidebar. Attaching
  * the portal root directly to <html> escapes body-level transforms so the
  * overlay is always painted relative to the viewport and centered correctly.
+ *
+ * The root itself is `pointer-events:none` and carries no exclusion: it is a
+ * container, not the visible viewport. Each overlay inside it declares
+ * `data-window-drag-exclude` on its own box, because from DSH 0.2.2-rc.1 macOS
+ * Desktop stops excluding controls automatically and only honors explicit
+ * regions — without it, a button pressed under the editor could drag the
+ * window instead of clicking.
  */
 export function Portal({ children }: { children: ReactNode }) {
   const [target, setTarget] = useState<HTMLElement | null>(null)

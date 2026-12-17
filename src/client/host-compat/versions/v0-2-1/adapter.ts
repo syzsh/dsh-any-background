@@ -21,8 +21,6 @@
  *     children and no promotion.
  *   · the five `conversation.session.header*` slot keys, still no `…leading`.
  *   · `PluginManagerPage.tsx` still emits the three anchors of the card list.
- *   · `TextShimmer` still marks its root `data-shimmer`, so the stroke exemption
- *     written for rc.1 stands.
  *
  * Re-checked at `0.2.1-rc.3` (`git diff rc.2 rc.3` on every file above), the
  * facts hold untouched: `design-platform.css`, both menu stylesheets and
@@ -133,6 +131,54 @@
  *     `ui-conversation/ContextMeter`'s `position:fixed` panel is NOT row chrome —
  *     `InputBar.tsx` mounts it in the composer, so the row never re-anchored it.)
  *
+ * Re-checked at `0.3.0-rc.2` — a new MINOR line, and the first build this folder
+ * speaks for outside the 0.2.1 patch line. Every field below is unchanged; this
+ * is the evidence, read from that tag's own sources:
+ *   · `ui-theme/src/styles/design-platform.css` still declares, inside `body { }`
+ *     blocks (never on `:root`), every token this plugin writes: `--dsw-alias-bg-base`,
+ *     `--dsw-specific-sidebar-fill`, `--dsw-alias-bg-layer-1/2/3`,
+ *     `--dsw-specific-input-major`, `--dsw-specific-menu` (still aliased TO
+ *     `--dsw-menu-surface-fill`), `--dsw-menu-surface-fill` and
+ *     `--dsw-alias-menu-group-header-fill`; `MenuGroup` is still the only consumer
+ *     of the last one. `gradient-shadow-text.css` still declares
+ *     `--dsw-menu-backdrop-filter` on `body` with no media query, so "0 = off
+ *     deletes the host's frost" still reads the same.
+ *   · `MenuSurface.module.css` is unchanged (`.material` at `z-index:-1` under an
+ *     isolated `.surface`). A THIRD menu shape did appear — `ui-schedule/TaskMenu`
+ *     paints its own `.list` from `--dsw-specific-menu` +
+ *     `--dsw-menu-backdrop-filter` — and it reads exactly the tokens
+ *     `LAYERED_MENU_SURFACE_WITH_GROUP_HEADER` already writes, so the answer needs
+ *     no new field (the shape is documented in `../shared.ts`).
+ *   · `ui-sidebar-right/shell/SidebarRight.module.css` and dockkit's `TabLayout.tsx`
+ *     still make the panel a stationary frame with sliding dockkit children
+ *     (`[data-dockkit-host]` / `[data-dockkit-empty]`), so `promotion: ''` and
+ *     `DOCKKIT_SLIDERS` stand. The native tab registry (`sidebarRightTabs.register`)
+ *     kept its shape, so `ownsSidebarGuideSurface: true` stands.
+ *   · the five `conversation.session.header*` slot keys are all still registered
+ *     (plus `…header.views.actions`, which portals to `body` and is claimed by the
+ *     tagger's portaled arm, as at rc.3).
+ *   · `PluginManagerPage.tsx` still emits `section[data-plugin-panel]`,
+ *     `section[data-plugin-scope] > ul.cards` and `section[data-plugin-loading] > ul`,
+ *     so `PLUGIN_PAGE_FROST_RULE` still frames the right boxes.
+ * What moved at that tag and needs NOTHING from this folder — each is handled (or
+ * deliberately not) where it belongs:
+ *   · portaled menus rose to `z-index:1100` (submenu 1101), above the modal layer;
+ *     the ladder is a §2-T fact, not an adapter field, and the plugin's own five
+ *     z writes stay inside their bounds.
+ *   · CSS Modules class names are `<hash>_<local>` — the shape this plugin's
+ *     `[class*="_localName"]` selectors were already written for.
+ *   · host style elements now carry `data-plugin` + `data-path` (no
+ *     `data-plugin-css`), which is what `third-party.ts` scans for; the renderer
+ *     also reorders `document.head` itself, so "our sheet is last" is now a
+ *     host-maintained invariant (§2-E) rather than an append-order accident.
+ *   · `MenuSurface` portals a `.backing` element on macOS that reads
+ *     `--dsw-alias-bg-base` — one more consumer of an owned token (§2-V), not a
+ *     question this folder answers.
+ *   · `ProfileContext.overlays` became `overlayPaths`; `installAnchor`, which the
+ *     version probe reads, is untouched.
+ *   · the client runtime is React 19 and the settings nav cell gained an icon
+ *     span — both handled in the client entry / manifest.
+ *
  * @module
  */
 import {
@@ -153,7 +199,7 @@ function panelFragments(): PanelFragments {
 
 export function createAdapter(host: HostInfo): HostAdapter {
   return {
-    id: '0.2.1-alpha.1…rc.3',
+    id: '0.2.1-alpha.1…rc.3, 0.3.0-rc.2',
     channel: '0.2.1',
     host,
     panelFragments,

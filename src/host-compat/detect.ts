@@ -86,15 +86,23 @@ async function versionFromLauncher(homeDir: string): Promise<string | null> {
 let cache: HostInfo | undefined
 
 /** Resolve (and cache) the host release + channel. `installAnchor` is
- *  `ctx.profileContext?.installAnchor`, read at plugin mount time.
+ *  `ctx.profileContext?.installAnchor`, read at plugin mount time — either the
+ *  value itself or a promise for it (`apply` reads it through a nested
+ *  `ctx.inject`, which is asynchronous, and passes the promise straight in).
  *
  *  A clamped verdict (`nearest`) is logged once: it means the plugin is styling a
  *  release it was never verified against, and that is the first thing to know when
  *  a new host build reports a broken surface. */
 export async function resolveHostInfo(installAnchor: unknown): Promise<HostInfo> {
   if (cache !== undefined) return cache
+  // Awaiting a plain value is a no-op, so both caller shapes work. WITHOUT it the
+  // probe is handed a Promise object, `versionFromAnchor`'s `typeof anchor !==
+  // 'string'` rejects it, and hop 1 never answers: on a plain `~/.dsh` home
+  // (basename not a version) every host then degrades to `unknown` and the
+  // per-version folders never apply — which is what v0.5.2 … v0.6.8 shipped.
+  const anchor: unknown = await installAnchor
   const homeDir = dshHomePath()
-  let version = await versionFromAnchor(installAnchor)
+  let version = await versionFromAnchor(anchor)
   if (version === null) version = await versionFromLauncher(homeDir)
   if (version === null) {
     const seg = basename(homeDir)

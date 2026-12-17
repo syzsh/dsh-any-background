@@ -30,7 +30,6 @@ import {
   PRODUCED_RULE,
   SETTINGS_STYLE_RULE,
   SIDEBAR_ONE_LAYER_RULE,
-  STROKE_RULE,
   TRAJECTORY_STYLE_RULE,
   exemptDefaultRule,
   headerPopoverRule,
@@ -38,6 +37,34 @@ import {
   popoverBlurRule,
 } from '../wallpaper'
 import { rHostAdapter, subscribeHostInfo } from './release'
+
+/**
+ * Whether the static sheet has anything to say. The master switch drives this
+ * (see `setThemeEnabled` in index.tsx): with the theme OFF the sheet is cut down
+ * to nothing.
+ *
+ * This is NOT redundant with the token teardown. Most of the sheet only
+ * rewrites tokens and targets claim classes, which an empty token set already
+ * neutralises — but two rules in it re-scope host layer tokens DIRECTLY, with
+ * no fallback: `SETTINGS_STYLE_RULE` sets `--dsw-alias-bg-layer-1/2/3:
+ * var(--dsh-any-bg-settings-layer-*)` on the settings dialog, and
+ * `TRAJECTORY_STYLE_RULE` does the same on the trajectory view. With the
+ * plugin variable removed, those `var()`s resolve to nothing and the layer
+ * tokens become UNSET on that subtree — the dialog's own children, which
+ * inherit their fill from them, came out transparent. That was the
+ * "settings stayed see-through after turning the wallpaper off" report.
+ * The variables being gone is exactly the problem; the rules must go too.
+ */
+let staticStylesEnabled = true
+
+/** Tell the static sheet whether the theme is on. Re-cuts it if that changed. */
+export function setStaticStylesEnabled(on: boolean): void {
+  staticStylesEnabled = on
+  refreshStaticStyles()
+}
+
+/** Re-cut the mounted sheet from the current verdict + switch (no-op if unchanged). */
+let refreshStaticStyles = (): void => {}
 
 /** The plugin's own dark-mode value on the body attribute the host sets. Scoping
  *  the gradient to it avoids matching the host's own theme attribute. */
@@ -51,8 +78,9 @@ const DARK_GRADIENT =
  * which several groups rely on:
  *   · headerPopoverRule() after popoverBlurRule() — a surface moving from the card
  *     group to the header group must win, not merely be listed twice.
- *   · PRODUCED_RULE / STROKE_RULE after the blur groups — they shield their
- *     surfaces from an inherited slider.
+ *   · PRODUCED_RULE after the blur groups — the produced surfaces write their
+ *     own paint and must land after every group whose selectors can also reach
+ *     them.
  *   · exemptDefaultRule() last of the token groups — an exemption has to land
  *     after whatever it exempts.
  *   · PLACEHOLDER_RULE genuinely last — `::placeholder` resets must survive every
@@ -65,6 +93,7 @@ const DARK_GRADIENT =
  * about position — a slot is only safe if it does not have to relocate.
  */
 export function buildStaticStyles(): string {
+  if (!staticStylesEnabled) return ''
   const adapter = rHostAdapter()
   const panel = adapter.panelFragments()
   // `← adapter` marks a version slot: the string it concatenates is chosen by the
@@ -90,7 +119,6 @@ export function buildStaticStyles(): string {
     + panel.blur // ← adapter: ditto
     + adapter.pluginPageRule // ← adapter: the plugin-manager block, absent on old lines
     + PRODUCED_RULE
-    + STROKE_RULE
     + headerPopoverRule() // ← adapter: same frost answer, header's own blur var
     + exemptDefaultRule() // ← adapter: the exemptions clear frost through it too
     // (No third-party accommodation lives here. This sheet is the plugin's contract
@@ -107,17 +135,21 @@ export function mountStaticStyles(): () => void {
   el.dataset.plugin = 'dsh-any-background'
   el.textContent = buildStaticStyles()
   document.head.appendChild(el)
-  // Re-resolve only when the verdict actually changes; the write is a full sheet
-  // swap, so it must not run on unrelated notifications.
+  // Re-resolve only when the text actually changes; the write is a full sheet
+  // swap, so it must not run on unrelated notifications. Two triggers: the host
+  // verdict landing, and the master switch flipping (below).
   let last = el.textContent
-  const unsubscribe = subscribeHostInfo(() => {
+  const rerender = (): void => {
     const next = buildStaticStyles()
     if (next !== last) {
       last = next
       el.textContent = next
     }
-  })
+  }
+  const unsubscribe = subscribeHostInfo(rerender)
+  refreshStaticStyles = rerender
   return () => {
+    refreshStaticStyles = () => {}
     unsubscribe()
     el.parentNode?.removeChild(el)
   }

@@ -26,23 +26,7 @@
  *     are on unchanged lines (verified by grep at both tags), so the blur arm
  *     stands as the rc.2 folder wrote it.
  *
- *  2. `ui-primitives/src/TextShimmer.tsx` is REWRITTEN. The old primitive set
- *     `data-text-shimmer` and painted the element itself with a clipped gradient
- *     (`background-clip:text` + `-webkit-text-fill-color:transparent`) sized by an
- *     inline `--dsh-text-shimmer-spread`, which no longer exists anywhere in the
- *     repo. The new one marks its root `data-shimmer` and moves the highlight onto
- *     an absolutely-positioned overlay (`.decoration` / `.sweep` / `.highlight`)
- *     tinted by `--dsw-alias-label-shimmer`, so the real glyphs keep their own
- *     color. Consequence for the stroke sliders: the old failure mode — a stroke
- *     repainting transparent-filled glyphs as one flat blob — is gone, but
- *     `-webkit-text-stroke` is still inherited, so the chat stroke would now land
- *     on BOTH the real text and the sweeping copy and double every glyph while it
- *     animates. Progress chrome still is not conversation prose, so the exemption
- *     stays and gains the new attribute (`STROKE_RULE`).
- *     More rows use it now: `ReasoningRow` and `GenericCommandCard` join
- *     `ChatGroupSeat` / `MessageItem` / `RunningStatus` / `DisclosureRow`.
- *
- *  3. `ui-plugin-manager` gains a first-read `ListSkeleton`. Its card `ul` carries
+ *  2. `ui-plugin-manager` gains a first-read `ListSkeleton`. Its card `ul` carries
  *     the same `.cards` class but sits under `section[data-plugin-loading]`
  *     instead of `section[data-plugin-scope]`, so the shared frost rule had to
  *     grow or the plugin page would show an unfrosted list for the length of the

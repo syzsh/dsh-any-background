@@ -25,8 +25,6 @@
  *   · the five `conversation.session.header*` slot keys, and still no `…leading`.
  *   · `PluginManagerPage.tsx` still emits `section[data-plugin-panel]` with the card
  *     `ul` under `[data-plugin-scope]` and `[data-plugin-loading]`.
- *   · `TextShimmer` keeps the rc.1 shape (`data-shimmer`), so the stroke exemption
- *     stands as written.
  *
  * What moved that reached this plugin WITHOUT a version branch, because the host
  * wrote it as a chain with a fallback:
