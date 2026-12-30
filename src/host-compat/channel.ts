@@ -38,7 +38,7 @@
  *  session header's View row grows a More menu that portals to `body` — already a
  *  header candidate through the tagger's portaled arm.
  *
- *  `0.2.1` ALSO answers for `0.3.0-rc.2` (the table's last row). A new MINOR line
+ *  `0.2.1` ALSO answers for `0.3.0-rc.2`. A new MINOR line
  *  opened, and every question this table asks still has the 0.2.1 answer — so it
  *  joins that channel rather than opening a folder that would assert the same
  *  things twice (the folder is keyed by what its FACTS cover, not by the version
@@ -48,6 +48,14 @@
  *  and the plugin-manager anchors are unchanged, and the new menu shape that did
  *  appear reads the very tokens the existing answer already writes.
  *
+ *  `0.4.0` IS KEYED TO THE PATCH LINE and opens its OWN folder (`v0-4-0-rc-2`,
+ *  checked at `0.4.0-rc.2`). Three of the four adapter fields still answer with
+ *  the 0.2.1 facts, but the plugin-manager page was rebuilt from a grouped card
+ *  list into a navigation-rail + detail workspace, so the `pluginPageRule` field
+ *  moved to `''` (the bare `ul` the old frost rule framed is gone). A real fact
+ *  change opens a folder rather than joining `0.2.1`; the re-read evidence is in
+ *  `versions/v0-4-0-rc-2/adapter.ts`.
+ *
  *  The 0.1.5 / 0.1.6 / 0.1.7 channels are GONE: their folders went with them, and a
  *  channel with no folder is a compile error, not a fallback. A host still sitting
  *  on that era clamps to the oldest row here and says so (`nearest`). */
@@ -55,6 +63,7 @@ export type HostChannel =
   | '0.2.0-rc'
   | '0.2.0-rc.2'
   | '0.2.1'
+  | '0.4.0'
   | 'unknown'
 
 /** A known channel — one that has a real adapter. */
@@ -94,6 +103,12 @@ export const SUPPORTED_RELEASES: readonly SupportedRelease[] = [
   // folder), so it joins that channel: a row is what moves the verdict from
   // `nearest` to `exact`, and a folder would only duplicate the assertions.
   { channel: '0.2.1', release: '0.3.0-rc.2' },
+  // The 0.4.0 line's first verified build. Three of the four adapter fields
+  // still answer with the 0.2.1 facts, but the plugin-manager page was rebuilt
+  // (the grouped card list the frost rule framed is gone), so `pluginPageRule`
+  // moved to `''` — a real fact change opens its own folder (`v0-4-0-rc-2`)
+  // rather than joining `0.2.1`. See that adapter for the re-read evidence.
+  { channel: '0.4.0', release: '0.4.0-rc.2' },
 ]
 
 /** How the chosen adapter relates to the release that was detected. Reported so a

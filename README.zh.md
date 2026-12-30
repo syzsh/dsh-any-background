@@ -4,7 +4,7 @@
   <a href="https://www.npmjs.com/package/dsh-any-background"><img alt="npm 版本" src="https://img.shields.io/npm/v/dsh-any-background?color=4d6bfe"></a>
   <a href="https://www.npmjs.com/package/dsh-any-background"><img alt="npm 月下载量" src="https://img.shields.io/npm/dm/dsh-any-background?color=4d6bfe"></a>
   <a href="https://github.com/Tkingxiao/dsh-any-background/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/npm/l/dsh-any-background?color=4d6bfe"></a>
-  <a href="https://www.npmjs.com/package/@deepseek-ai/dsh?activeTab=versions"><img alt="支持的 DSH 版本：0.2.0-rc.1 ~ 0.2.1-rc.3 及其上" src="https://img.shields.io/badge/DSH-0.2.0--rc.1%20~%200.2.1--rc.3%2B-4d6bfe" /></a>
+  <a href="https://www.npmjs.com/package/@deepseek-ai/dsh?activeTab=versions"><img alt="支持的 DSH 版本：0.2.0-rc.1 ~ 0.4.0-rc.2 及其上" src="https://img.shields.io/badge/DSH-0.2.0--rc.1%20~%200.4.0--rc.2%2B-4d6bfe" /></a>
   <a href="https://github.com/topics/dsh-better-sidebar"><img alt="插件生态：GitHub topic dsh-better-sidebar" src="https://img.shields.io/badge/%E6%8F%92%E4%BB%B6%E7%94%9F%E6%80%81-topic%20dsh--better--sidebar-4d6bfe" /></a><br /><br />
   <a href="https://github.com/Tkingxiao/dsh-any-background"><img src="https://img.shields.io/github/stars/Tkingxiao/dsh-any-background?style=social" alt="GitHub stars"></a>
   <a href="https://dsh.directory/plugins/tkingxiao/dsh-any-background"><img src="https://dsh.directory/badges/listed.svg" alt="dsh.directory listed"></a>
@@ -12,7 +12,7 @@
 
 [English](README.md) | 中文
 
-一个 **DeepSeek Harness** 外观插件：自定义主题色、背景壁纸（图片 / 视频），以及逐表面的透明度与模糊度控制。兼容 **DSH `0.2.0-rc.1` 直至 `0.3.0-rc.2`，其上所有版本一并放行**（官方右侧栏「主题」卡片等界面按宿主是否提供右侧栏注册表扩展点自动启用，缺失时静默跳过）。
+一个 **DeepSeek Harness** 外观插件：自定义主题色、背景壁纸（图片 / 视频），以及逐表面的透明度与模糊度控制。兼容 **DSH `0.2.0-rc.1` 直至 `0.4.0-rc.2`，其上所有版本一并放行**（官方右侧栏「主题」卡片等界面按宿主是否提供右侧栏注册表扩展点自动启用，缺失时静默跳过）。
 
 ---
 
@@ -80,6 +80,13 @@
 
 ## 更新日志（只保留最近两个版本）
 
+### v0.6.10（兼容 DSH 0.4.0）
+
+- **`0.4.0-rc.2` 已核对并登记。** 与 `0.3.0-rc.2`（四个字段回答与 `v0-2-1` 完全一致、并入该渠道）不同，`0.4.0` 线有一个字段变了，因此新开目录 `v0-4-0-rc-2`：`engines.dsh`、六条受门禁的 peer 与 `dsh.compatibility` 一并登记，一条 `SUPPORTED_RELEASES` 行把判定从 `nearest` 升为 `exact`。令牌契约、dockkit 滑动归属、五个会话头部槽位键、z-index 阶梯、输入位接管卡片与设置导航图标契约都在该 tag 重新读过，均未变。
+- **插件管理页重构，其磨砂规则随之退役。** 宿主把分组卡片列表（`[data-plugin-scope] > ul.cards`）换成了"导航栏 + 详情"工作区。旧 `PLUGIN_PAGE_FROST_RULE` 框住的那张裸列表已不存在；新页面的表面本就直接绘制插件接管的令牌（详情卡片读 card 滑块全局重设的 layer 令牌，页头条读 `--dsw-alias-bg-base`），因此无需额外框块即可跟随滑块。`0.4.0` 适配层于是下发 `pluginPageRule: ''`，而不是带一条宿主永远匹配不到的选择器。
+- **轨迹视图的透明度 / 模糊滑块跟上视图的新根节点。** `0.4.0-alpha.2` 移除了轨迹根节点原先打的 `data-conversation-composer-overlay` 属性（升级指南 `conversation-scroll-marks`）；View 改为在自己的根上用一段 CSS 形状伸到输入框下方。轨迹选择器现为双臂——`0.3.0-rc.2` 及以下走旧属性，`0.4.0+` 走会话视图区下那个包含轨迹专属 `[data-trajectory-scroll]` 账本的结构化 `_root` 盒——每个宿主各匹配自己那一臂，样式代码里不比较任何版本字符串。
+- **无配置、功能或界面改动。** 这是一次纯兼容发布：设置页、壁纸 / 视频 / 字体流程、轮换、档案与总开关全部不变，存量配置读回完全一致。
+
 ### v0.6.9（兼容 DSH 0.3.0：修复"壁纸全没了"）
 
 - **修复：更新 DSH 客户端后，主题设置里的壁纸、主题色、历史与轮换列表全部消失（数据并没有丢）。** 0.2.2-rc.2 起宿主移除了 `connection.requestRejection`，并让 webServer 路由自带 `auth` 策略（默认 `required`）。插件的 RPC 通道第一行就调那个已删除的方法 → 每个 RPC 以 HTTP 400 失败 → 客户端读不到配置、按默认值恢复；壁纸/视频/字体路由又因没声明 `auth` 而对无凭据的 `<img>`/`<video>` 回 401。现在启动时探测宿主形状：旧宿主的注册对象逐字节不变，新宿主按"每个表面维持它一直以来的策略"注册（RPC 通道与上传 `required`，静态资源 `anonymous`）。
@@ -98,11 +105,6 @@
 - **`0.3.0-rc.2` 已核对并登记**：适配层四个字段的回答与 `v0-2-1` 完全一致，按仓库规则不新开目录，只加一条 `SUPPORTED_RELEASES` 行（判定从 `nearest` 升为 `exact`）；`engines.dsh`、六条 peer 与 `dsh.compatibility` 一并登记。
 - 顺带修三处新版宿主上的偏差：设置导航图标改用 `settings.section.icon` 契约（旧宿主保留 DOM 兜底，并改为按标签而不是按第一个 span 匹配）；悬停预览卡片改读主题令牌 `--dsw-alias-hovercard-bg`（`--dsw-hovercard-bg` 在 0.3.0 已不存在）；两个全屏浮层声明 `data-window-drag-exclude`（macOS 桌面壳不再自动把控件排除出窗口拖拽区）。
 - `react` peer 放宽为 `^18.2.0 || ^19.0.0`（宿主自 0.2.3 起提供 React 19）。
-
-### v0.6.8（切换视频后记住各自的播放设置）
-
-- **修复：从壁纸轮换列表或历史记录切换视频后，播放速度和循环间隔回到默认值。** 切换时服务端装好了新视频，但没有把"这是哪一个视频"告诉界面，界面便无从查出这段视频自己的设置。现在服务端随响应返回该视频的路径，界面当场采纳，因此每段视频都记得自己的速度与间隔。
-- 本地选择视频上传后同样立即确立身份，不再等下一次读取配置。
 
 ## 安装
 
@@ -146,8 +148,8 @@ pnpm dsh web
 
 ## 兼容性
 
-- **[`dsh web`](https://github.com/deepseek-ai/deepseek-harness) `0.2.0-rc.1` ~ `0.3.0-rc.2`，其上所有版本一并放行** — `engines.dsh`、受门禁的 `@deepseek-ai/dsh-*` `peerDependencies` 与 `dsh.compatibility.dsh` 先逐一列出本插件核对过的构建（`0.2.0-rc.1`、`0.2.0-rc.2`、`0.2.1-alpha.1` … `0.2.1-rc.3`、`0.3.0-rc.2`），再以不设上界的 `>=0.2.0-rc.1` 收尾，让其后每一个 release 都能加载。不设上界是有意选的：宿主强制的正是这份 peer 列表——范围没写到的版本会在导入任何模块之前被整行禁用——一条写到头的范围等于在一款还能正常工作的插件前面砌墙。没见过的 release 会取最近的一份事实，并在日志里写清它离 `exact` 有多远；一份过期事实最坏的代价是某个滑块不再淡出宿主已经搬走的那个表面，而一道失败关闭的版本检查代价是整个插件。`dsh.compatibility.dshReleases` 记录哪些构建被核对过、怎么核对的：列表里的每个 release 都是按 tag 逐包比对其事实目录核实的。这道门禁也意味着安装或更新插件后仍需重启 `dsh web`——检查发生在 profile 组装时，而不是插件更新时——但不设上界的总括，正让已经升到更新宿主的机器不再需要先等插件发版（或手工授予精确版本豁免 `dsh plugin allow-version`）。宿主版本在运行时由 Node 半侧解析，依赖特定宿主版本渠道的功能（右侧栏面板模糊、官方侧栏「主题」卡片）只在对应宿主结构存在时启用，其余功能在整个范围内表现一致。**`0.1.5` / `0.1.6` / `0.1.7` 这一档已移出兼容范围**：那些事实目录断言的东西已经没有再被核对，而一张没人核对的表比没有表更糟；范围从 `0.2.0-rc.1` 起步，意味着更旧的宿主会在组装期被明确拒绝，而不是被一份错的适配事实悄悄改版式。
-- **版本适配隔离**：release 由 Node 半侧从进程自身那份 `@deepseek-ai/dsh/package.json` 读出（客户端上下文不暴露版本；`ctx.profileContext.installAnchor` 指不到时退回启动器的磁盘布局），经 `read` RPC 下发后只由前置适配层路由——`src/host-compat/` 负责探测与渠道归类，`src/client/host-compat/versions/` 下**每个事实集合一个目录**（`v0-2-0-rc-1` / `v0-2-0-rc-2` / `v0-2-1` / `unknown`），各自描述该版本的面板力学、头部槽位键、插件页形状，以及菜单的底色与磨砂落在哪一层。目录按它覆盖的事实命名，不按版本号的形状：`0.2.0-rc.1` 与 `0.2.0-rc.2` 同属一个预发布渠道，但 rc.2 改了吸顶菜单分组标题取色的令牌，于是这条补丁行上并着两个目录，较新的那个按开启它的那个构建命名。**事实没变的更新版本不新开目录，而是并入那份仍然成立的事实目录**——整条 `0.2.1` 线（`alpha.1` … `rc.3`）正因如此都坐在 `v0-2-1` 里，每个核对过的构建各占一条 `SUPPORTED_RELEASES` 行，判定都是 `exact` 而不是 `line`。底码只向适配层提问（引导页表面归谁、模糊挂在哪一层、菜单该重写哪些令牌），不比较版本字符串。同一补丁行内的其它构建（将来的 `0.2.1-rc.4` 之于核对基准 `rc.3`）用该行的档位；整条补丁行都不在已核对范围内才收边取最近的一档并写日志——`0.2.1-rc.3` 之上的每一个 release 如今就是靠这一档加载的。只有解析不到 release 时归入 `unknown`，回退到按 DOM 形状探测（`:has()` 双臂）而不是猜一个版本；适配新宿主 = 新增一个版本目录并在注册表登记。
+- **[`dsh web`](https://github.com/deepseek-ai/deepseek-harness) `0.2.0-rc.1` ~ `0.4.0-rc.2`，其上所有版本一并放行** — `engines.dsh`、受门禁的 `@deepseek-ai/dsh-*` `peerDependencies` 与 `dsh.compatibility.dsh` 先逐一列出本插件核对过的构建（`0.2.0-rc.1`、`0.2.0-rc.2`、`0.2.1-alpha.1` … `0.2.1-rc.3`、`0.3.0-rc.2`、`0.4.0-rc.2`），再以不设上界的 `>=0.2.0-rc.1` 收尾，让其后每一个 release 都能加载。不设上界是有意选的：宿主强制的正是这份 peer 列表——范围没写到的版本会在导入任何模块之前被整行禁用——一条写到头的范围等于在一款还能正常工作的插件前面砌墙。没见过的 release 会取最近的一份事实，并在日志里写清它离 `exact` 有多远；一份过期事实最坏的代价是某个滑块不再淡出宿主已经搬走的那个表面，而一道失败关闭的版本检查代价是整个插件。`dsh.compatibility.dshReleases` 记录哪些构建被核对过、怎么核对的：列表里的每个 release 都是按 tag 逐包比对其事实目录核实的。这道门禁也意味着安装或更新插件后仍需重启 `dsh web`——检查发生在 profile 组装时，而不是插件更新时——但不设上界的总括，正让已经升到更新宿主的机器不再需要先等插件发版（或手工授予精确版本豁免 `dsh plugin allow-version`）。宿主版本在运行时由 Node 半侧解析，依赖特定宿主版本渠道的功能（右侧栏面板模糊、官方侧栏「主题」卡片）只在对应宿主结构存在时启用，其余功能在整个范围内表现一致。**`0.1.5` / `0.1.6` / `0.1.7` 这一档已移出兼容范围**：那些事实目录断言的东西已经没有再被核对，而一张没人核对的表比没有表更糟；范围从 `0.2.0-rc.1` 起步，意味着更旧的宿主会在组装期被明确拒绝，而不是被一份错的适配事实悄悄改版式。
+- **版本适配隔离**：release 由 Node 半侧从进程自身那份 `@deepseek-ai/dsh/package.json` 读出（客户端上下文不暴露版本；`ctx.profileContext.installAnchor` 指不到时退回启动器的磁盘布局），经 `read` RPC 下发后只由前置适配层路由——`src/host-compat/` 负责探测与渠道归类，`src/client/host-compat/versions/` 下**每个事实集合一个目录**（`v0-2-0-rc-1` / `v0-2-0-rc-2` / `v0-2-1` / `v0-4-0-rc-2` / `unknown`），各自描述该版本的面板力学、头部槽位键、插件页形状，以及菜单的底色与磨砂落在哪一层。目录按它覆盖的事实命名，不按版本号的形状：`0.2.0-rc.1` 与 `0.2.0-rc.2` 同属一个预发布渠道，但 rc.2 改了吸顶菜单分组标题取色的令牌，于是这条补丁行上并着两个目录，较新的那个按开启它的那个构建命名。**事实没变的更新版本不新开目录，而是并入那份仍然成立的事实目录**——整条 `0.2.1` 线（`alpha.1` … `rc.3`）与 `0.3.0-rc.2` 正因如此都坐在 `v0-2-1` 里，每个核对过的构建各占一条 `SUPPORTED_RELEASES` 行，判定都是 `exact` 而不是 `line`；`0.4.0-rc.2` 则因一个字段确实变了（插件管理页重构，其磨砂规则退役为 `''`）而新开 `v0-4-0-rc-2`。底码只向适配层提问（引导页表面归谁、模糊挂在哪一层、菜单该重写哪些令牌），不比较版本字符串。同一补丁行内的其它构建（将来的 `0.2.1-rc.4` 之于核对基准 `rc.3`）用该行的档位；整条补丁行都不在已核对范围内才收边取最近的一档并写日志——`0.4.0-rc.2` 之上的每一个 release 如今就是靠这一档加载的。只有解析不到 release 时归入 `unknown`，回退到按 DOM 形状探测（`:has()` 双臂）而不是猜一个版本；适配新宿主 = 新增一个版本目录并在注册表登记。
 - **[DSHA](https://github.com/DSH-APP/DSHA)** — DeepSeek Harness 安卓启动器（免 ROOT、免 Termux）。其包内 dsh 为 `0.1.5-rc.2`，自 v0.3.7 起**低于本插件的兼容下界**：peer 门禁会在组装期拒绝它，所以插件在那上面根本不加载，而不是拿 0.2.x 的事实去改版那个壳。
 ## 权限、副作用与边界
 

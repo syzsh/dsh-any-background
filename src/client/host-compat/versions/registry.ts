@@ -37,12 +37,14 @@ import type { HostAdapter, HostChannel, HostInfo } from './types'
 import { createAdapter as adapterFor020rc } from './v0-2-0-rc-1/adapter'
 import { createAdapter as adapterFor020rc2 } from './v0-2-0-rc-2/adapter'
 import { createAdapter as adapterFor021 } from './v0-2-1/adapter'
+import { createAdapter as adapterFor040rc2 } from './v0-4-0-rc-2/adapter'
 import { createAdapter as adapterForUnknown } from './unknown/adapter'
 
 const ADAPTERS: Record<HostChannel, (host: HostInfo) => HostAdapter> = {
   '0.2.0-rc': adapterFor020rc,
   '0.2.0-rc.2': adapterFor020rc2,
   '0.2.1': adapterFor021,
+  '0.4.0': adapterFor040rc2,
   unknown: adapterForUnknown,
 }
 

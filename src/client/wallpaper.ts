@@ -2022,8 +2022,28 @@ export function applySettingsOverrides(op: number): void {
 // The trajectory view's own panels fully cover the root, so retinting only the
 // root background is invisible. Re-scope the view root's layer tokens to
 // plugin-owned variables so every surface follows the trajectory slider.
+//
+// The root's host marker moved, so the selector carries one arm per generation
+// (the same dual-arm shape the token var() chains use — no version compare):
+//   · through 0.3.0-rc.2 the trajectory view root stamped
+//     `data-conversation-composer-overlay` (ui-conversation InputBar/Views).
+//   · 0.4.0-alpha.2 REMOVED that attribute (upgrade guide
+//     `conversation-scroll-marks`): a View now reaches under the composer with a
+//     CSS shape on its own root instead. The trajectory root is the
+//     `views.module.css` `.root` box (`isolation:isolate; z-index:1;
+//     background:var(--dsw-alias-bg-layer-1)`, ui-trajectory
+//     `TrajectoryView.tsx:575`), rendered inside the Conversation's
+//     `[class*="_viewArea"]` wrapper (`DefaultConversationViews.tsx:37`). It has
+//     no data attribute of its own, so it is identified structurally: the
+//     `_root` box under the view area that contains the trajectory-only
+//     `[data-trajectory-scroll]` ledger (`TrajectoryTable.tsx:2926`). The
+//     `:has()` arm is inert on hosts without that marker, and the old attribute
+//     arm is inert on 0.4.0+, so each host matches exactly its own arm.
+export const TRAJECTORY_ROOT_SEL =
+  '[data-conversation-composer-overlay],' +
+  '[class*="_viewArea"] [class*="_root"]:has([data-trajectory-scroll])'
 export const TRAJECTORY_STYLE_RULE =
-  '[data-conversation-composer-overlay]{' +
+  TRAJECTORY_ROOT_SEL + '{' +
   // No fallback inside var(): a self-referential fallback would be a cycle.
   '--dsw-alias-bg-layer-1:var(--dsh-any-traj-layer-1);' +
   '--dsw-alias-bg-layer-2:var(--dsh-any-traj-layer-2);' +
@@ -2445,11 +2465,17 @@ export function setPartBlur(part: keyof PartBlurs, v: number): void {
 //   ConversationRoot
 //     header                     — title + tabs, OUTSIDE the scrollport
 //     [data-conversation-scroll] — the single scrollport
-//       [data-chat-flow]         ← chat column (flow content, NOT scrollable)
-//       [data-conversation-composer-overlay] ← trajectory view root
+//       [class*="_viewArea"]     — the active view's wrapper
+//         [data-chat-flow]       ← chat column (flow content, NOT scrollable)
+//         trajectory `_root`     ← trajectory view root (contains
+//                                  [data-trajectory-scroll]; on ≤0.3.0-rc.2 it
+//                                  stamped data-conversation-composer-overlay)
 //       [data-composer-seat]     — sticky composer, a sibling
 // The input is sticky inside the same scrollport, so the stable host markers
 // are used; generic heuristics remain as a chat fallback for marker-less hosts.
+// The trajectory root selector is dual-arm (see TRAJECTORY_ROOT_SEL): the old
+// attribute through 0.3.0-rc.2, the structural `_root`:has(trajectory) box on
+// 0.4.0+ where the attribute was removed.
 //
 // Cards are ALWAYS styled once their host exists — sliders at zero only turn
 // surface/border transparent, so the layout never reflows and the view cannot
@@ -2470,7 +2496,7 @@ interface ViewCardSpec {
 
 const VIEW_CARDS: ViewCardSpec[] = [
   { sel: '[data-chat-flow]', mark: 'data-dab-chat-card', prev: 'dabChatPrev', opacity: rChatTextOpacity, blur: () => rBlurs().chat, fallback: true },
-  { sel: '[data-conversation-composer-overlay]', mark: 'data-dab-traj-card', prev: 'dabTrajPrev', opacity: rTrajectoryOpacity, blur: () => rBlurs().trajectory, plain: true },
+  { sel: TRAJECTORY_ROOT_SEL, mark: 'data-dab-traj-card', prev: 'dabTrajPrev', opacity: rTrajectoryOpacity, blur: () => rBlurs().trajectory, plain: true },
 ]
 
 const viewTargets: Array<HTMLElement | null> = VIEW_CARDS.map(() => null)
@@ -2572,9 +2598,12 @@ function discoverViewTarget(idx: number, spec: ViewCardSpec): HTMLElement | null
   // routinely the column's only tall element, so the heuristic below would dress
   // that page up as a chat card and hang a 15px frost over the whole window.
   // Every release in the supported range emits at least one of these four.
+  // (data-conversation-composer-overlay was removed at 0.4.0-alpha.2; the
+  // trajectory ledger's data-trajectory-scroll takes its place as the fourth
+  // signal, and data-conversation-scroll alone already covers every host.)
   if (
     centerEl.querySelector(
-      '[data-chat-flow],[data-conversation-scroll],[data-composer-seat],[data-conversation-composer-overlay]'
+      '[data-chat-flow],[data-conversation-scroll],[data-composer-seat],[data-trajectory-scroll]'
     ) === null
   ) return null
   // On the harness, an absent [data-chat-flow] just means the chat view is not
